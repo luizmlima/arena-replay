@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderConflict, OrderStore
+from backend.public_security import PublicGuard, private_file
 from backend.fulfillment import Tickets, filenames, worker
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
@@ -39,9 +40,13 @@ class OrderRequest(QuoteRequest):
     delivery: Literal['combined', 'individual', 'both'] = 'combined'
 
 
-def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = None) -> FastAPI:
+def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = None,
+               public_mode: bool | None = None) -> FastAPI:
     storage = Path(storage).resolve()
     enabled = os.getenv('ARENA_TEST_PAYMENTS') == '1' if test_payments is None else test_payments
+    public_mode = os.getenv('ARENA_PUBLIC_MODE') == '1' if public_mode is None else public_mode
+    if public_mode and enabled:
+        raise RuntimeError('Public mode cannot be combined with simulated payments.')
     tickets = Tickets()
 
     @asynccontextmanager
@@ -63,7 +68,10 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             stop.set()
             thread.join()
 
-    app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan)
+    app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan,
+                  docs_url=None if public_mode else "/docs",
+                  redoc_url=None if public_mode else "/redoc",
+                  openapi_url=None if public_mode else "/openapi.json")
 
     class StorageMiddleware:
         def __init__(self, app):
@@ -85,6 +93,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
                 await self.app(scope, receive, send)
 
     app.add_middleware(StorageMiddleware)
+    app.add_middleware(PublicGuard, public_mode=public_mode)
     previews = storage / 'previews' / 'api'
     preview_lock = Lock()
     # Initialize the store only once per app, even on concurrent first requests.
@@ -219,7 +228,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         if order is None or filename not in filenames(order):
             raise HTTPException(404, 'Download unavailable')
         path = storage / 'exports' / 'orders' / str(identifier) / filename
-        if not path.is_file() or path.is_symlink():
+        if not private_file(storage, path):
             raise HTTPException(404, 'Download unavailable')
         return FileResponse(path, media_type='video/mp4', filename=filename,
                             headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
@@ -248,7 +257,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
     @app.get('/api/previews/{identifier}')
     def get_preview(identifier: UUID):
         path = previews / f'{identifier}.mp4'
-        if not path.is_file() or path.is_symlink():
+        if not private_file(storage, path):
             raise HTTPException(404, 'Preview not found')
         return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store'})
 
