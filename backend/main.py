@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderConflict, OrderStore
+from backend.admin import register_admin
 from backend.fulfillment import Tickets, filenames, worker
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
@@ -252,6 +253,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             raise HTTPException(404, 'Preview not found')
         return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store'})
 
+    register_admin(app, storage, order_store, os.getenv('ARENA_ADMIN_PASSWORD'))
     return app
 
 

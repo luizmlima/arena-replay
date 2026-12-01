@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Administração | Arena Replay</title><link rel="stylesheet" href="/admin/style.css"><script src="/admin/app.js" defer></script>
+</head>
+<body>
+<header><div class="brand">ARENA <span>REPLAY</span><small>ADMINISTRAÇÃO</small></div><button id="logout" hidden>Sair</button></header>
+<main>
+<section id="login" class="panel login"><p class="eyebrow">Área reservada</p><h1>Painel da arena</h1><p>Entre para acompanhar as gravações, os pedidos e o armazenamento.</p><form id="loginForm"><label for="password">Senha administrativa</label><input id="password" type="password" autocomplete="current-password" required><button class="primary" type="submit">Entrar</button></form></section>
+<p id="notice" role="status" aria-live="polite"></p>
+<div id="dashboard" hidden>
+<div class="intro"><div><p class="eyebrow">Visão geral</p><h1>Operação da arena</h1><p id="updated" class="muted"></p></div><button id="refresh">Atualizar</button></div>
+<p class="banner">Ambiente de teste. Os valores abaixo não representam pagamentos reais.</p>
+<section class="metrics" aria-label="Indicadores"><article class="panel metric"><p>Pedidos registrados</p><strong id="total">—</strong></article><article class="panel metric"><p>Pagamentos simulados</p><strong id="revenue">—</strong></article><article class="panel metric"><p>Aguardando pagamento</p><strong id="pending">—</strong></article><article class="panel metric"><p>Vídeos prontos</p><strong id="ready">—</strong></article></section>
+<section class="panel"><h2>Gravações por quadra</h2><p class="muted">Último segmento salvo no disco. Não indica conexão ao vivo da câmera.</p><div id="courts" class="courts"></div></section>
+<section class="panel"><h2>Armazenamento</h2><p id="diskText"></p><progress id="disk" max="100" value="0" aria-label="Ocupação do disco"></progress><p id="maintenance" class="muted"></p></section>
+<section class="panel"><h2>Pedidos recentes</h2><p class="muted" id="orderCount"></p><div id="orders"></div></section>
+<section class="panel"><h2>Configurações de referência</h2><p class="muted">Somente leitura. O gravador pode ser iniciado com horários diferentes.</p><dl id="defaults"></dl></section>
+</div>
+</main><footer>ARENA REPLAY · Painel local de teste</footer>
+</body></html>
