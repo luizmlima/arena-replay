@@ -17,6 +17,14 @@ export default function Checkout({court,mode,ranges,quote}:Props){
  const [downloading,setDownloading]=useState(false);
  const [files,setFiles]=useState<{name:string;url:string}[]>([]);
  const inFlight=useRef(false);
+ const selectionKey=JSON.stringify([court,mode,ranges]);
+ const previousSelection=useRef(selectionKey);
+ // Selecting new clips returns to checkout; saved orders remain in history.
+ useEffect(()=>{
+   if(previousSelection.current===selectionKey||busy||downloading)return;
+   previousSelection.current=selectionKey;
+   if(ranges.length&&active){setActive(null);setOrder(null);setFiles([]);setError('');setShowHistory(false);}
+ },[selectionKey,busy,downloading,active,ranges.length]);
  useEffect(()=>{void paymentConfig().then(setTestEnabled).catch(()=>setTestEnabled(false));},[]);
  useEffect(()=>{setFiles([]);},[active?.id]);
  useEffect(()=>{
@@ -45,7 +53,7 @@ export default function Checkout({court,mode,ranges,quote}:Props){
    catch(e){setError(e instanceof Error?e.message:'Não foi possível concluir.');}
    finally{inFlight.current=false;setBusy(false);}
  }
- useEffect(()=>{try{const saved:Entry[]=readSaved(localStorage);setEntries(saved);setStorageOk(true);if(saved[0]){setActive(saved[0]);if(saved[0].id)void load(saved[0]);}}catch{setError('Não foi possível acessar os pedidos locais. Permita o armazenamento do navegador para comprar.');}},[]);
+ useEffect(()=>{try{const saved:Entry[]=readSaved(localStorage);setEntries(saved);setStorageOk(true);}catch{setError('Não foi possível acessar os pedidos locais. Permita o armazenamento do navegador para comprar.');}},[]);
  async function create(){
    if(!quote||!ranges.length||!court||inFlight.current||!storageOk||active)return;
    try {const body:Body={mode,delivery:mode==='full_hour'?'combined':delivery,ranges};const entry:Entry={token:crypto.randomUUID(),court,body,id:null};persist(entry);await load(entry);}
