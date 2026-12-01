@@ -9,7 +9,7 @@ import signal
 import subprocess
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time as wall_time
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -89,13 +89,82 @@ def shutdown(cameras: list[Camera]) -> None:
             proc.wait()
 
 
+
+@dataclass(frozen=True)
+class RecordingWindow:
+    """Daily half-open local-time window, including windows crossing midnight."""
+
+    start: wall_time = wall_time(18, 0)
+    end: wall_time = wall_time(0, 0)
+
+    def __post_init__(self) -> None:
+        if self.start == self.end:
+            raise ValueError("Start and end must differ; use manual mode for continuous recording")
+        if self.start.tzinfo is not None or self.end.tzinfo is not None:
+            raise ValueError("Schedule must use local wall-clock times")
+
+    def includes(self, now: datetime) -> bool:
+        if now.tzinfo is None or now.utcoffset() is None:
+            raise ValueError("An aware datetime is required")
+        local = now.astimezone(ARENA_ZONE).time()
+        if self.start < self.end:
+            return self.start <= local < self.end
+        return local >= self.start or local < self.end
+
+
+def parse_wall_time(value: str) -> wall_time:
+    try:
+        parsed = datetime.strptime(value, "%H:%M").time()
+        if parsed.strftime("%H:%M") != value:
+            raise ValueError
+        return parsed
+    except ValueError:
+        raise argparse.ArgumentTypeError("Use HH:MM (00:00 to 23:59)") from None
+
+
+@dataclass
+class RecordingSupervisor:
+    cameras: list[Camera]
+    root: Path
+    segment_seconds: int
+    retry_seconds: float
+    window: RecordingWindow | None = None
+    active: bool | None = None
+
+    def tick(self, now: datetime) -> None:
+        allowed = self.window is None or self.window.includes(now)
+        if allowed != self.active:
+            LOG.info("Recording window %s", "open" if allowed else "closed")
+            if not allowed:
+                shutdown(self.cameras)
+                for camera in self.cameras:
+                    camera.process = None
+                    camera.retry_at = 0.0
+            self.active = allowed
+        if allowed:
+            for camera in self.cameras:
+                camera.tick(self.root, self.segment_seconds, self.retry_seconds)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path("storage/recordings"))
     parser.add_argument("--segment-seconds", type=int, default=60)
     parser.add_argument("--retry-seconds", type=float, default=3)
     parser.add_argument("--rtsp-base", default="rtsp://127.0.0.1:8554")
+    parser.add_argument("--scheduled", action="store_true", help="Record only in the daily local-time window")
+    parser.add_argument("--start", type=parse_wall_time, default=wall_time(18, 0))
+    parser.add_argument("--end", type=parse_wall_time, default=wall_time(0, 0))
+    parser.add_argument("--check-schedule", action="store_true", help="Print the current schedule state without starting FFmpeg")
     args = parser.parse_args()
+    try:
+        window = RecordingWindow(args.start, args.end)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.check_schedule:
+        now = datetime.now(ARENA_ZONE)
+        print(f"Local time: {now.isoformat(timespec='seconds')}; window: {window.start:%H:%M}-{window.end:%H:%M}; {'OPEN' if window.includes(now) else 'CLOSED'}")
+        return 0
     if args.segment_seconds < 1 or args.retry_seconds < 1:
         parser.error("segment and retry durations must be at least 1 second")
     if shutil.which("ffmpeg") is None:
@@ -104,6 +173,8 @@ def main() -> int:
     root.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cameras = [Camera(court, f"{args.rtsp_base.rstrip('/')}/{court}") for court in COURTS]
+    supervisor = RecordingSupervisor(cameras, root, args.segment_seconds, args.retry_seconds,
+                                     window if args.scheduled else None)
     stopping = False
 
     def stop(_signum, _frame):
@@ -114,10 +185,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, stop)
     try:
         while not stopping:
-            for camera in cameras:
-                if stopping:
-                    break
-                camera.tick(root, args.segment_seconds, args.retry_seconds)
+            supervisor.tick(datetime.now(UTC))
             time.sleep(0.25)
     finally:
         shutdown(cameras)
