@@ -96,3 +96,35 @@ class OrderStore:
         if row is None or not hmac.compare_digest(row['token_hash'], self.digest(token)):
             return None
         return self.public(row)
+
+    def mark_test_paid(self, identifier: UUID, token: UUID) -> dict | None:
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM orders WHERE id = ?', (str(identifier),)).fetchone()
+            if row is None or not hmac.compare_digest(row['token_hash'], self.digest(token)):
+                return None
+            if row['status'] == 'pending_payment':
+                db.execute("UPDATE orders SET status='paid' WHERE id=?", (str(identifier),))
+            return self.public(db.execute('SELECT * FROM orders WHERE id=?', (str(identifier),)).fetchone())
+
+    def recover_interrupted(self):
+        with self.connection() as db:
+            db.execute("UPDATE orders SET status='paid' WHERE status='processing'")
+
+    def claim(self) -> dict | None:
+        with self.connection() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("SELECT * FROM orders WHERE status='paid' ORDER BY created_at, id LIMIT 1").fetchone()
+            if row is None:
+                return None
+            db.execute("UPDATE orders SET status='processing' WHERE id=?", (row['id'],))
+            return self.public(row) | {'status': 'processing'}
+
+    def finish(self, identifier: str, success: bool):
+        with self.connection() as db:
+            db.execute("UPDATE orders SET status=? WHERE id=? AND status='processing'", ('ready' if success else 'failed', identifier))
+
+    def ready(self, identifier: UUID) -> dict | None:
+        with self.connection() as db:
+            row = db.execute("SELECT * FROM orders WHERE id=? AND status='ready'", (str(identifier),)).fetchone()
+        return self.public(row) if row is not None else None

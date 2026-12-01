@@ -1,18 +1,21 @@
 """Local-only API prototype. Do not expose to the public internet."""
+from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Lock
+from threading import Event, Lock, Thread
 from typing import Literal
 from uuid import UUID, uuid4
 import logging
+import os
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderConflict, OrderStore
+from backend.fulfillment import Tickets, filenames, worker
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
 from video_worker import generate_preview
@@ -35,14 +38,42 @@ class OrderRequest(QuoteRequest):
     delivery: Literal['combined', 'individual', 'both'] = 'combined'
 
 
-def create_app(storage: Path = Path('storage')) -> FastAPI:
-    app = FastAPI(title='Arena Replay', version='0.2.0', description='Local prototype; persistent orders, no payment or original downloads.')
+def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = None) -> FastAPI:
     storage = Path(storage).resolve()
+    enabled = os.getenv('ARENA_TEST_PAYMENTS') == '1' if test_payments is None else test_payments
+    tickets = Tickets()
+
+    @asynccontextmanager
+    async def lifespan(app):
+        if not enabled:
+            yield
+            return
+        # Single Uvicorn process only; do not use --workers or --reload in this mode.
+        store = order_store()
+        store.recover_interrupted()
+        stop = Event()
+        thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+    app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan)
     previews = storage / 'previews' / 'api'
     preview_lock = Lock()
-    # Open lazily: imports and unrelated preview tests need not create a database.
-    def order_store():
-        return OrderStore(storage / 'database' / 'orders.sqlite3')
+    # Initialize the store only once per app, even on concurrent first requests.
+    # The store opens a separate SQLite connection for each operation.
+    store_lock = Lock()
+    cached_store: OrderStore | None = None
+
+    def order_store() -> OrderStore:
+        nonlocal cached_store
+        with store_lock:
+            if cached_store is None:
+                cached_store = OrderStore(storage / 'database' / 'orders.sqlite3')
+            return cached_store
 
     def catalog(court: str):
         if court not in COURTS:
@@ -133,6 +164,41 @@ def create_app(storage: Path = Path('storage')) -> FastAPI:
         if order is None:
             raise HTTPException(404, 'Order not found')
         return order
+
+    @app.get('/api/checkout/config')
+    def checkout_config():
+        return {'test_payments': enabled}
+
+    @app.post('/api/orders/{identifier}/simulate-payment')
+    def simulate_payment(identifier: UUID, x_order_token: UUID4 = Header()):
+        if not enabled:
+            raise HTTPException(404, 'Test payments disabled')
+        order = order_store().mark_test_paid(identifier, x_order_token)
+        if order is None:
+            raise HTTPException(404, 'Order not found')
+        return order
+
+    @app.get('/api/orders/{identifier}/files')
+    def order_files(identifier: UUID, x_order_token: UUID4 = Header()):
+        order = order_store().get(identifier, x_order_token)
+        if order is None:
+            raise HTTPException(404, 'Order not found')
+        if order['status'] != 'ready':
+            raise HTTPException(409, 'Files not ready')
+        return [{'name': name, 'url': tickets.issue(identifier, name)} for name in filenames(order)]
+
+    @app.get('/api/downloads/{identifier}/{filename}')
+    def download(identifier: UUID, filename: str, expires: int, signature: str):
+        if not tickets.valid(identifier, filename, expires, signature):
+            raise HTTPException(404, 'Download unavailable')
+        order = order_store().ready(identifier)
+        if order is None or filename not in filenames(order):
+            raise HTTPException(404, 'Download unavailable')
+        path = storage / 'exports' / 'orders' / str(identifier) / filename
+        if not path.is_file() or path.is_symlink():
+            raise HTTPException(404, 'Download unavailable')
+        return FileResponse(path, media_type='video/mp4', filename=filename,
+                            headers={'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer'})
 
     @app.post('/api/courts/{court}/preview')
     def preview(court: str, request: TimeRange):

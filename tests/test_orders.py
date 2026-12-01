@@ -111,3 +111,40 @@ def test_real_recording_checkout(tmp_path):
     result = create(client, ranges=[rng(0, 2)], delivery='combined')
     assert result.status_code == 201, result.text
     assert result.json()['price_cents'] == 500
+
+
+def test_concurrent_initialization_reuses_store(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, Lock
+    from backend.orders import OrderStore
+    import time
+
+    calls = []
+    calls_lock = Lock()
+    start = Barrier(8)
+
+    def tracked_store(path):
+        with calls_lock:
+            calls.append(path)
+        time.sleep(0.03)
+        return OrderStore(path)
+
+    monkeypatch.setattr('backend.main.OrderStore', tracked_store)
+    monkeypatch.setattr('backend.main.load_catalog', lambda root, court: [
+        Segment(tmp_path / 'a.ts', BASE, BASE + timedelta(hours=2))
+    ])
+    client = TestClient(create_app(tmp_path))
+    tokens = [str(uuid4()) for _ in range(8)]
+
+    def request(token):
+        start.wait(timeout=10)
+        return create(client, token)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(request, tokens))
+    assert all(r.status_code == 201 for r in results)
+    assert len({r.json()['id'] for r in results}) == 8
+    assert len(calls) == 1
+    with sqlite3.connect(tmp_path / 'database' / 'orders.sqlite3') as db:
+        assert db.execute('SELECT count(*) FROM orders').fetchone()[0] == 8
+        assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'

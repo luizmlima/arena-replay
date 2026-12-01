@@ -1,5 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
-import {readSaved,saveEntry,requestOrder} from './checkout.mjs';
+import {readSaved,saveEntry,requestOrder,paymentConfig,simulatePayment,requestFiles} from './checkout.mjs';
 
 type Mode='replay'|'full_hour';
 type Delivery='combined'|'individual'|'both';
@@ -13,10 +13,34 @@ const descriptions:Record<Delivery,string>={combined:'Todas as jogadas em um ún
 const statuses:Record<string,string>={pending_payment:'Aguardando pagamento',paid:'Pagamento confirmado',processing:'Processando vídeos',ready:'Disponível para download',failed:'Falha no processamento',expired:'Pedido expirado'};
 export default function Checkout({court,mode,ranges,quote}:Props){
  const [entries,setEntries]=useState<Entry[]>([]),[active,setActive]=useState<Entry|null>(null),[order,setOrder]=useState<Order|null>(null),[delivery,setDelivery]=useState<Delivery>('combined'),[busy,setBusy]=useState(false),[error,setError]=useState(''),[storageOk,setStorageOk]=useState(false),[showHistory,setShowHistory]=useState(false);
+ const [testEnabled,setTestEnabled]=useState(false);
+ const [downloading,setDownloading]=useState(false);
+ const [files,setFiles]=useState<{name:string;url:string}[]>([]);
  const inFlight=useRef(false);
+ useEffect(()=>{void paymentConfig().then(setTestEnabled).catch(()=>setTestEnabled(false));},[]);
+ useEffect(()=>{setFiles([]);},[active?.id]);
+ useEffect(()=>{
+   if(!active?.id||!order||!['paid','processing'].includes(order.status))return;
+   let stopped=false;
+   const poll=async()=>{if(inFlight.current)return;try{const next:Order=await requestOrder(active);if(!stopped)setOrder(current=>current?.id===next.id?next:current);}catch{/* Manual refresh remains available. */}};
+   const timer=window.setInterval(()=>void poll(),2000);
+   return()=>{stopped=true;window.clearInterval(timer);};
+ },[active?.id,order?.status]);
+ async function pay(entry:Entry){
+   if(inFlight.current||!testEnabled)return;inFlight.current=true;setBusy(true);setError('');
+   try{const next:Order=await simulatePayment(entry);setOrder(next);}
+   catch(e){setError(e instanceof Error?e.message:'Pagamento de teste indisponível.');}
+   finally{inFlight.current=false;setBusy(false);}
+ }
+ async function getFiles(entry:Entry){
+   if(downloading)return;setDownloading(true);setError('');
+   try{setFiles(await requestFiles(entry));}
+   catch(e){setError(e instanceof Error?e.message:'Não foi possível liberar os links.');}
+   finally{setDownloading(false);}
+ }
  function persist(entry:Entry){const next:Entry[]=saveEntry(localStorage,readSaved(localStorage),entry);setEntries(next);}
  async function load(entry:Entry){
-   if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');setActive(entry);setOrder(null);
+   if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');setActive(entry);setOrder(null);setFiles([]);
    try {const result:Order=await requestOrder(entry);const updated={...entry,id:result.id};setOrder(result);setActive(updated);persist(updated);}
    catch(e){setError(e instanceof Error?e.message:'Não foi possível concluir.');}
    finally{inFlight.current=false;setBusy(false);}
@@ -27,17 +51,20 @@ export default function Checkout({court,mode,ranges,quote}:Props){
    try {const body:Body={mode,delivery:mode==='full_hour'?'combined':delivery,ranges};const entry:Entry={token:crypto.randomUUID(),court,body,id:null};persist(entry);await load(entry);}
    catch(e){setError(e instanceof Error?e.message:'Não foi possível salvar o pedido neste navegador.');}
  }
- function newPurchase(){if(inFlight.current)return;setActive(null);setOrder(null);setError('');setShowHistory(false);}
+ function newPurchase(){if(inFlight.current||downloading)return;setActive(null);setFiles([]);setOrder(null);setError('');setShowHistory(false);}
  return <div className="checkout" aria-busy={busy}>
-   {entries.length>0&&<><button type="button" className="quiet historyToggle" aria-expanded={showHistory} onClick={()=>setShowHistory(v=>!v)}>Meus pedidos neste aparelho ({entries.length})</button>{showHistory&&<div className="orderHistory">{entries.map(e=><button type="button" key={e.token} disabled={busy} onClick={()=>{setShowHistory(false);if(e.id)void load(e);else{setActive(e);setOrder(null);setError('');}}}><span>{e.court.replace('court','Quadra ')} · {e.body.mode==='full_hour'?'Hora completa':'Replay'}</span><small>{e.id?`Pedido ${e.id.slice(0,8)}`:'Envio pendente'}</small></button>)}</div>}</>}
+   {entries.length>0&&<><button type="button" className="quiet historyToggle" aria-expanded={showHistory} onClick={()=>setShowHistory(v=>!v)}>Meus pedidos neste aparelho ({entries.length})</button>{showHistory&&<div className="orderHistory">{entries.map(e=><button type="button" key={e.token} disabled={busy||downloading} onClick={()=>{setShowHistory(false);if(e.id)void load(e);else{setActive(e);setOrder(null);setError('');}}}><span>{e.court.replace('court','Quadra ')} · {e.body.mode==='full_hour'?'Hora completa':'Replay'}</span><small>{e.id?`Pedido ${e.id.slice(0,8)}`:'Envio pendente'}</small></button>)}</div>}</>}
    {active?<section className="orderSummary" aria-label="Pedido">
      <p className="eyebrow">SEU PEDIDO</p><h3>{order?statuses[order.status]??order.status:busy?'Consultando pedido…':active.id?'Pedido salvo · consulta indisponível':'Pedido pendente de envio'}</h3>
-     {order?<><p className="orderNumber">Pedido {order.id.slice(0,8)}</p><dl><dt>Quadra</dt><dd>{order.court.replace('court','')}</dd><dt>Entrega</dt><dd>{labels[order.delivery]}</dd><dt>Total confirmado</dt><dd>{money(order.price_cents)}</dd></dl><button className="primary" disabled>Pagamento em breve</button><small>Pedido salvo. Nenhuma cobrança foi realizada.</small></>:<><small>A seleção original foi guardada neste aparelho. Você pode tentar novamente sem duplicar o pedido.</small><button className="primary" disabled={busy} onClick={()=>void load(active)}>{busy?'Consultando…':active.id?'Consultar novamente':'Tentar envio'}</button></>}
-     {order&&<button className="secondary" disabled={busy} onClick={()=>void load(active)}>Atualizar status</button>}
-     <button className="quiet" disabled={busy} onClick={newPurchase}>Voltar à seleção / nova compra</button>
+     {order?<><p className="orderNumber">Pedido {order.id.slice(0,8)}</p><dl><dt>Quadra</dt><dd>{order.court.replace('court','')}</dd><dt>Entrega</dt><dd>{labels[order.delivery]}</dd><dt>Total confirmado</dt><dd>{money(order.price_cents)}</dd></dl>{order.status==='pending_payment'&&<><button className="primary" disabled={busy||!testEnabled} onClick={()=>void pay(active)}>{busy?'Confirmando…':testEnabled?'Simular pagamento':'Pagamento em breve'}</button><small>Ambiente de teste. Nenhuma cobrança real.</small></>}
+     {['paid','processing'].includes(order.status)&&<p role="status">Preparando seus vídeos. Você pode sair e voltar pelo menu Meus pedidos.</p>}
+     {order.status==='ready'&&<><button className="primary" disabled={downloading||busy} onClick={()=>void getFiles(active)}>{downloading?'Carregando…':files.length?'Renovar links de download':'Liberar downloads'}</button>{files.length>0&&<div className="downloadFiles">{files.map(f=><a key={f.name} className="downloadFile" href={f.url} download referrerPolicy="no-referrer">Baixar {f.name}</a>)}<small>Links válidos por 10 minutos. Se expirarem, renove acima.</small></div>}</>}
+     {order.status==='failed'&&<p className="error" role="alert">Não foi possível preparar os vídeos. Nenhuma cobrança real foi feita. Consulte os logs do servidor.</p>}</>:<><small>A seleção original foi guardada neste aparelho. Você pode tentar novamente sem duplicar o pedido.</small><button className="primary" disabled={busy} onClick={()=>void load(active)}>{busy?'Consultando…':active.id?'Consultar novamente':'Tentar envio'}</button></>}
+     {order&&<button className="secondary" disabled={busy||downloading} onClick={()=>void load(active)}>Atualizar status</button>}
+     <button className="quiet" disabled={busy||downloading} onClick={newPurchase}>Voltar à seleção / nova compra</button>
    </section>:<>
      {ranges.length>0&&<fieldset className="deliveryOptions"><legend>Como deseja receber?</legend>{(mode==='full_hour'?(['combined'] as Delivery[]):(['combined','individual','both'] as Delivery[])).map(option=><label key={option} className="deliveryOption"><input type="radio" name="delivery" value={option} checked={(mode==='full_hour'?'combined':delivery)===option} onChange={()=>setDelivery(option)}/><span><strong>{labels[option]}</strong><small>{descriptions[option]}</small></span></label>)}</fieldset>}
-     <button className="primary checkoutSubmit" disabled={!quote||!ranges.length||busy||!storageOk} onClick={()=>void create()}>{busy?'Criando pedido…':'Criar pedido'}</button><small>O valor é confirmado pelo servidor. Pagamento e download ainda não estão disponíveis.</small>
+     <button className="primary checkoutSubmit" disabled={!quote||!ranges.length||busy||!storageOk} onClick={()=>void create()}>{busy?'Criando pedido…':'Criar pedido'}</button><small>O valor é confirmado pelo servidor. Pagamento real ainda não disponível.</small>
    </>}
    {error&&<p className="error" role="alert">{error}</p>}
    <small className="orderPrivacy">Acesso ao pedido salvo neste navegador. Não limpe os dados do site se quiser recuperá-lo.</small>

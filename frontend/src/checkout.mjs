@@ -26,3 +26,25 @@ export async function requestOrder(entry, fetcher = fetch) {
   if (!order || typeof order.id !== 'string' || typeof order.price_cents !== 'number' || typeof order.status !== 'string') throw new Error('Resposta inválida do servidor.');
   return order;
 }
+
+export async function paymentConfig(fetcher = fetch) {
+  const response = await fetcher('/api/checkout/config', {cache:'no-store'});
+  if (!response.ok) return false;
+  return (await response.json()).test_payments === true;
+}
+/** @param {any} entry @param {typeof fetch} fetcher */
+export async function simulatePayment(entry, fetcher = fetch) {
+  if (!entry.id) throw new Error('Pedido ainda não foi criado.');
+  const response = await fetcher(`/api/orders/${encodeURIComponent(entry.id)}/simulate-payment`, {method:'POST',headers:{'X-Order-Token':entry.token},cache:'no-store'});
+  if (!response.ok) throw new Error('Não foi possível confirmar o pagamento de teste.');
+  return response.json();
+}
+/** @param {any} entry @param {typeof fetch} fetcher */
+export async function requestFiles(entry, fetcher = fetch) {
+  if (!entry.id) throw new Error('Pedido ainda não foi criado.');
+  const response = await fetcher(`/api/orders/${encodeURIComponent(entry.id)}/files`, {headers:{'X-Order-Token':entry.token},cache:'no-store'});
+  if (!response.ok) throw new Error('Arquivos ainda indisponíveis.');
+  const files = await response.json();
+  if (!Array.isArray(files) || files.some(f=>typeof f.name!=='string'||typeof f.url!=='string'||!f.url.startsWith('/api/downloads/'))) throw new Error('Resposta de download inválida.');
+  return files;
+}
