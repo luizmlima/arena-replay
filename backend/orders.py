@@ -1,0 +1,98 @@
+"""Persistent, local-only checkout records. No payment or fulfillment in v0.1."""
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import sqlite3
+from contextlib import contextmanager
+from datetime import UTC, datetime
+from pathlib import Path
+from uuid import UUID, uuid4
+
+
+class OrderConflict(ValueError):
+    """The checkout token has already been used for another selection."""
+
+
+class OrderStore:
+    def __init__(self, path: Path):
+        self.path = path
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with self.connection() as db:
+            db.execute('PRAGMA journal_mode=WAL')
+            db.execute('''CREATE TABLE IF NOT EXISTS orders (
+                id TEXT PRIMARY KEY,
+                token_hash TEXT NOT NULL UNIQUE,
+                selection TEXT NOT NULL,
+                duration_seconds REAL NOT NULL CHECK(duration_seconds > 0),
+                price_cents INTEGER NOT NULL CHECK(price_cents > 0),
+                currency TEXT NOT NULL CHECK(currency = 'BRL'),
+                status TEXT NOT NULL CHECK(status IN (
+                    'pending_payment', 'paid', 'processing', 'ready', 'failed', 'expired'
+                )),
+                created_at TEXT NOT NULL
+            )''')
+
+    @contextmanager
+    def connection(self):
+        db = sqlite3.connect(self.path, timeout=5)
+        db.row_factory = sqlite3.Row
+        try:
+            with db:
+                yield db
+        finally:
+            db.close()
+
+    @staticmethod
+    def digest(token: UUID) -> str:
+        return hashlib.sha256(token.bytes).hexdigest()
+
+    @staticmethod
+    def canonical(selection: dict) -> str:
+        return json.dumps(selection, sort_keys=True, separators=(',', ':'))
+
+    @staticmethod
+    def public(row: sqlite3.Row) -> dict:
+        return {
+            'id': row['id'], **json.loads(row['selection']),
+            'duration_seconds': row['duration_seconds'], 'price_cents': row['price_cents'],
+            'currency': row['currency'], 'status': row['status'],
+            'created_at': row['created_at'],
+        }
+
+    def existing(self, token: UUID, selection: dict) -> dict | None:
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM orders WHERE token_hash = ?', (self.digest(token),)).fetchone()
+        if row is None:
+            return None
+        if row['selection'] != self.canonical(selection):
+            raise OrderConflict('Checkout token already used for another selection.')
+        return self.public(row)
+
+    def create(self, token: UUID, selection: dict, quote: dict) -> dict:
+        digest = self.digest(token)
+        payload = self.canonical(selection)
+        with self.connection() as db:
+            # Serialize competing checkout writes and reuse an existing order on retries.
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute('SELECT * FROM orders WHERE token_hash = ?', (digest,)).fetchone()
+            if row is not None:
+                if row['selection'] != payload:
+                    raise OrderConflict('Checkout token already used for another selection.')
+                return self.public(row)
+            identifier = str(uuid4())
+            db.execute('''INSERT INTO orders
+                (id, token_hash, selection, duration_seconds, price_cents, currency, status, created_at)
+                VALUES (?, ?, ?, ?, ?, ?, 'pending_payment', ?)''', (
+                identifier, digest, payload, quote['duration_seconds'], quote['price_cents'],
+                quote['currency'], datetime.now(UTC).isoformat(),
+            ))
+            return self.public(db.execute('SELECT * FROM orders WHERE id = ?', (identifier,)).fetchone())
+
+    def get(self, identifier: UUID, token: UUID) -> dict | None:
+        with self.connection() as db:
+            row = db.execute('SELECT * FROM orders WHERE id = ?', (str(identifier),)).fetchone()
+        if row is None or not hmac.compare_digest(row['token_hash'], self.digest(token)):
+            return None
+        return self.public(row)

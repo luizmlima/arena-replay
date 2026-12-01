@@ -8,10 +8,11 @@ from typing import Literal
 from uuid import UUID, uuid4
 import logging
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, UUID4
 
+from backend.orders import OrderConflict, OrderStore
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
 from video_worker import generate_preview
@@ -29,11 +30,19 @@ class QuoteRequest(BaseModel):
     ranges: list[TimeRange] = Field(min_length=1, max_length=30)
 
 
+class OrderRequest(QuoteRequest):
+    model_config = ConfigDict(extra='forbid')
+    delivery: Literal['combined', 'individual', 'both'] = 'combined'
+
+
 def create_app(storage: Path = Path('storage')) -> FastAPI:
-    app = FastAPI(title='Arena Replay', version='0.1.0', description='Local prototype; no payment or original downloads.')
+    app = FastAPI(title='Arena Replay', version='0.2.0', description='Local prototype; persistent orders, no payment or original downloads.')
     storage = Path(storage).resolve()
     previews = storage / 'previews' / 'api'
     preview_lock = Lock()
+    # Open lazily: imports and unrelated preview tests need not create a database.
+    def order_store():
+        return OrderStore(storage / 'database' / 'orders.sqlite3')
 
     def catalog(court: str):
         if court not in COURTS:
@@ -96,6 +105,34 @@ def create_app(storage: Path = Path('storage')) -> FastAPI:
                 raise HTTPException(422, 'Replay selections are limited to 60 minutes in this prototype.')
             cents = max(500, int((Decimal(micros) * 500 / 60_000_000).quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
         return {'mode': request.mode, 'duration_seconds': micros / 1_000_000, 'price_cents': cents, 'currency': 'BRL'}
+
+    @app.post('/api/courts/{court}/orders', status_code=201)
+    def create_order(court: str, request: OrderRequest, x_order_token: UUID4 = Header()):
+        if court not in COURTS:
+            raise HTTPException(404, 'Unknown court')
+        if request.mode == 'full_hour' and request.delivery != 'combined':
+            raise HTTPException(422, 'Full hour is delivered as one MP4.')
+        try:
+            ordered = sorted((utc(r.start), utc(r.end)) for r in request.ranges)
+        except (ValueError, OverflowError) as exc:
+            raise HTTPException(422, str(exc)) from None
+        selection = {'court': court, 'mode': request.mode, 'delivery': request.delivery,
+                     'ranges': [{'start': a.isoformat(), 'end': b.isoformat()} for a, b in ordered]}
+        try:
+            store = order_store()
+            existing = store.existing(x_order_token, selection)
+            if existing is not None:
+                return existing
+            return store.create(x_order_token, selection, quote(court, request))
+        except OrderConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+
+    @app.get('/api/orders/{identifier}')
+    def get_order(identifier: UUID, x_order_token: UUID4 = Header()):
+        order = order_store().get(identifier, x_order_token)
+        if order is None:
+            raise HTTPException(404, 'Order not found')
+        return order
 
     @app.post('/api/courts/{court}/preview')
     def preview(court: str, request: TimeRange):
