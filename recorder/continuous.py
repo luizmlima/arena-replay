@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import logging
 import shutil
 import signal
@@ -17,6 +18,7 @@ from zoneinfo import ZoneInfo
 
 from recorder.storage_lock import StorageBusy, storage_lock
 from recorder.settings import load_settings
+from recorder.health import publish
 
 LOG = logging.getLogger(__name__)
 COURTS = tuple(f"court{i:02d}" for i in range(1, 5))
@@ -53,14 +55,44 @@ class Camera:
     process: subprocess.Popen | None = None
     retry_at: float = 0.0
 
+    session: Path | None = None
+    state: str = "connecting"
+    last_progress: float = 0.0
+    manifest_size: int = 0
+    terminate_at: float | None = None
+
     def tick(self, root: Path, segment_seconds: int, retry_seconds: float) -> None:
         now = time.monotonic()
         if self.process is not None:
             status = self.process.poll()
             if status is None:
+                if self.terminate_at is not None:
+                    if now >= self.terminate_at:
+                        try:
+                            self.process.kill()
+                        except ProcessLookupError:
+                            pass
+                    return
+                try:
+                    size = (self.session / "segments.csv").stat().st_size if self.session else 0
+                except OSError:
+                    size = 0
+                if size > self.manifest_size:
+                    self.manifest_size = size
+                    self.last_progress = now
+                    self.state = "recording"
+                elif now - self.last_progress >= max(30, 2 * segment_seconds + 15):
+                    LOG.warning("%s has no finalized segments; restarting capture", self.court)
+                    self.state = "stalled"
+                    self.terminate_at = now + 5
+                    try:
+                        self.process.send_signal(signal.SIGINT)
+                    except ProcessLookupError:
+                        pass
                 return
             LOG.warning("%s stopped (exit=%s); retrying in %.1fs", self.court, status, retry_seconds)
             self.process = None
+            self.state = "reconnecting"
             self.retry_at = now + retry_seconds
         if now < self.retry_at:
             return
@@ -70,9 +102,15 @@ class Camera:
                 ffmpeg_command(self.url, session, segment_seconds),
                 start_new_session=True,
             )
+            self.session = session
+            self.last_progress = now
+            self.manifest_size = 0
+            self.terminate_at = None
+            self.state = "connecting" if self.state != "reconnecting" else "reconnecting"
             LOG.info("%s recording session: %s", self.court, session)
         except OSError as exc:
             LOG.error("%s could not start: %s", self.court, exc)
+            self.state = "reconnecting"
             self.retry_at = now + retry_seconds
 
 
@@ -144,9 +182,12 @@ class RecordingSupervisor:
                 for camera in self.cameras:
                     camera.process = None
                     camera.retry_at = 0.0
+                    camera.state = "outside_window"
             self.active = allowed
         if allowed:
             for camera in self.cameras:
+                if camera.state == "outside_window":
+                    camera.state = "connecting"
                 camera.tick(self.root, self.segment_seconds, self.retry_seconds)
 
 
@@ -196,6 +237,22 @@ def main() -> int:
     guard = ExitStack()
     held = False
     next_settings_check = 0.0
+    next_heartbeat = 0.0
+    # Only one recorder can own a storage root/heartbeat.
+    instance = (root.parent / '.recorder-instance.lock').open('a')
+    try:
+        fcntl.flock(instance, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        instance.close()
+        LOG.error("Another recorder is already running for this storage")
+        return 1
+
+    def heartbeat(now, states, *, running=True):
+        try:
+            publish(root.parent, states, now, running=running)
+        except OSError:
+            LOG.exception("Could not write recorder heartbeat")
+
     try:
         while not stopping:
             now = datetime.now(UTC)
@@ -212,18 +269,24 @@ def main() -> int:
                     held = True
                 except StorageBusy:
                     LOG.warning("Maintenance active; recording will retry in one second")
+                    heartbeat(now, dict.fromkeys(COURTS, "storage_busy"))
                     time.sleep(1)
                     continue
             supervisor.tick(now)
             if not allowed and held:
                 guard.close()
                 held = False
+            if time.monotonic() >= next_heartbeat:
+                heartbeat(now, {c.court: c.state for c in cameras})
+                next_heartbeat = time.monotonic() + 2
             time.sleep(0.25)
     finally:
         try:
             shutdown(cameras)
         finally:
             guard.close()
+            heartbeat(datetime.now(UTC), dict.fromkeys(COURTS, "offline"), running=False)
+            instance.close()
         LOG.info("Recorder stopped")
     return 0
 

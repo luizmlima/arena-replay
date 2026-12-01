@@ -16,6 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from backend.orders import OrderStore
 from recorder.continuous import ARENA_ZONE, COURTS, RecordingWindow, parse_wall_time
 from recorder.settings import load_settings
+from recorder.health import read_health
 
 ASSETS = Path(__file__).resolve().parent / 'admin_ui'
 STATUSES = ('pending_payment', 'paid', 'processing', 'ready', 'failed', 'expired')
@@ -72,10 +73,12 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
                            'delivery': selection['delivery'], 'duration_seconds': row['duration_seconds'],
                            'price_cents': row['price_cents'], 'status': row['status'], 'created_at': row['created_at']})
     cameras = []
+    states = read_health(storage, now)
     for court in COURTS:
         last = last_segment(storage, court)
         age = (now - last).total_seconds() if last else None
         cameras.append({'court': court, 'last_segment_at': last.astimezone(ARENA_ZONE).isoformat() if last else None,
+                        'status': states[court],
                         'recent_segment': age is not None and 0 <= age <= 120})
     marker = storage / '.maintenance-last-success'
     last_maintenance = None
