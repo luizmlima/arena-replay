@@ -14,6 +14,8 @@ from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from recorder.storage_lock import storage_lock
+
 LOG = logging.getLogger(__name__)
 COURTS = tuple(f"court{i:02d}" for i in range(1, 5))
 ARENA_ZONE = ZoneInfo("America/Fortaleza")
@@ -183,13 +185,14 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    try:
-        while not stopping:
-            supervisor.tick(datetime.now(UTC))
-            time.sleep(0.25)
-    finally:
-        shutdown(cameras)
-        LOG.info("Recorder stopped")
+    with storage_lock(root.parent):
+        try:
+            while not stopping:
+                supervisor.tick(datetime.now(UTC))
+                time.sleep(0.25)
+        finally:
+            shutdown(cameras)
+            LOG.info("Recorder stopped")
     return 0
 
 

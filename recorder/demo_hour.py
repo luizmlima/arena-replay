@@ -8,6 +8,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 from recorder.catalog import load_catalog
+from recorder.storage_lock import storage_lock
 from recorder.continuous import ARENA_ZONE, COURTS
 
 
@@ -50,7 +51,8 @@ def main() -> None:
     parser.add_argument('--root', type=Path, default=Path('storage/recordings'))
     args = parser.parse_args()
     try:
-        target = create_demo_hour(args.root, args.court, args.date, args.hour)
+        with storage_lock(args.root.resolve().parent):
+            target = create_demo_hour(args.root, args.court, args.date, args.hour)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f'Demo hour error: {exc}\n')
     print(f'Synthetic recording ready: {target}')

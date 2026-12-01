@@ -19,6 +19,7 @@ from backend.fulfillment import Tickets, filenames, worker
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
 from video_worker import generate_preview
+from recorder.storage_lock import storage_lock
 
 log = logging.getLogger(__name__)
 
@@ -45,20 +46,21 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
 
     @asynccontextmanager
     async def lifespan(app):
-        if not enabled:
-            yield
-            return
-        # Single Uvicorn process only; do not use --workers or --reload in this mode.
-        store = order_store()
-        store.recover_interrupted()
-        stop = Event()
-        thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
-        thread.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            thread.join()
+        with storage_lock(storage):
+            if not enabled:
+                yield
+                return
+            # Single Uvicorn process only; do not use --workers or --reload in this mode.
+            store = order_store()
+            store.recover_interrupted()
+            stop = Event()
+            thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
+            thread.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                thread.join()
 
     app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan)
     previews = storage / 'previews' / 'api'
