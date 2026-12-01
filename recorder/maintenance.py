@@ -4,7 +4,7 @@ import argparse
 import logging
 import os
 import signal
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Event
@@ -12,25 +12,39 @@ from threading import Event
 from recorder.continuous import ARENA_ZONE
 from recorder.storage_lock import StorageBusy, storage_lock
 from recorder.storage_manager import apply_plan, run
+from recorder.settings import Settings, load_settings, minutes
 
 LOG = logging.getLogger(__name__)
 MARKER = '.maintenance-last-success'
 
 
-def eligible(now: datetime) -> bool:
+def maintenance_day(now: datetime, settings: Settings) -> date | None:
     if now.utcoffset() is None:
         raise ValueError('Aware datetime required')
-    return time(4) <= now.astimezone(ARENA_ZONE).time() < time(17, 45)
+    local = now.astimezone(ARENA_ZONE)
+    current = local.hour*60 + local.minute
+    begin = minutes(settings.maintenance)
+    span = (minutes(settings.start)-begin)%1440-15
+    if (current-begin)%1440 >= span:
+        return None
+    return local.date() - timedelta(days=int(current < begin))
+
+
+def eligible(now: datetime, settings: Settings | None = None) -> bool:
+    return maintenance_day(now, settings or Settings()) is not None
 
 
 def daily_tick(storage: Path, now: datetime) -> str:
-    """Apply at most once per local date. Busy or failed attempts never mark success."""
-    if not eligible(now):
-        return 'outside_window'
+    """Apply at most once per scheduled local date."""
     storage = storage.resolve()
-    today = now.astimezone(ARENA_ZONE).date()
+    today = maintenance_day(now, load_settings(storage))
+    if today is None:
+        return 'outside_window'
     try:
         with storage_lock(storage, exclusive=True):
+            # Settings may have changed while waiting for the lock.
+            if maintenance_day(now, load_settings(storage)) != today:
+                return 'outside_window'
             marker = storage / MARKER
             if marker.is_symlink():
                 raise ValueError('Invalid maintenance marker')
@@ -74,7 +88,7 @@ def main() -> int:
     stop = Event()
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, lambda *_: stop.set())
-    LOG.info('Daily maintenance scheduled at 04:00; retries until 17:45 (America/Fortaleza)')
+    LOG.info('Daily maintenance uses shared operational settings (America/Fortaleza)')
     last_status = None
     while not stop.is_set():
         try:

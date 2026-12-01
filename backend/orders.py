@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import fcntl
 import hmac
 import json
 import sqlite3
@@ -19,8 +20,10 @@ class OrderStore:
     def __init__(self, path: Path):
         self.path = path
         path.parent.mkdir(parents=True, exist_ok=True)
-        with self.connection() as db:
-            db.execute('PRAGMA journal_mode=WAL')
+        with path.with_suffix('.init.lock').open('a') as guard, self.connection() as db:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            if db.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
+                db.execute('PRAGMA journal_mode=WAL')
             db.execute('''CREATE TABLE IF NOT EXISTS orders (
                 id TEXT PRIMARY KEY,
                 token_hash TEXT NOT NULL UNIQUE,

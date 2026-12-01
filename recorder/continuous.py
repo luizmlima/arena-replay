@@ -16,6 +16,7 @@ from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 from recorder.storage_lock import StorageBusy, storage_lock
+from recorder.settings import load_settings
 
 LOG = logging.getLogger(__name__)
 COURTS = tuple(f"court{i:02d}" for i in range(1, 5))
@@ -156,12 +157,16 @@ def main() -> int:
     parser.add_argument("--retry-seconds", type=float, default=3)
     parser.add_argument("--rtsp-base", default="rtsp://127.0.0.1:8554")
     parser.add_argument("--scheduled", action="store_true", help="Record only in the daily local-time window")
-    parser.add_argument("--start", type=parse_wall_time, default=wall_time(18, 0))
-    parser.add_argument("--end", type=parse_wall_time, default=wall_time(0, 0))
+    parser.add_argument("--start", type=parse_wall_time, default=None)
+    parser.add_argument("--end", type=parse_wall_time, default=None)
     parser.add_argument("--check-schedule", action="store_true", help="Print the current schedule state without starting FFmpeg")
     args = parser.parse_args()
+    root = args.root.resolve()
+    def configured_window():
+        settings = load_settings(root.parent)
+        return RecordingWindow(args.start or parse_wall_time(settings.start), args.end or parse_wall_time(settings.end))
     try:
-        window = RecordingWindow(args.start, args.end)
+        window = configured_window() if args.scheduled or args.check_schedule else RecordingWindow(args.start or wall_time(18), args.end or wall_time(0))
     except ValueError as exc:
         parser.error(str(exc))
     if args.check_schedule:
@@ -190,9 +195,16 @@ def main() -> int:
     # Outside the window the recorder stays alive but does not pin storage.
     guard = ExitStack()
     held = False
+    next_settings_check = 0.0
     try:
         while not stopping:
             now = datetime.now(UTC)
+            if args.scheduled and time.monotonic() >= next_settings_check:
+                try:
+                    supervisor.window = configured_window()
+                except (ValueError, OSError):
+                    LOG.exception("Invalid settings; retaining last valid recording window")
+                next_settings_check = time.monotonic() + 2
             allowed = supervisor.window is None or supervisor.window.includes(now)
             if allowed and not held:
                 try:

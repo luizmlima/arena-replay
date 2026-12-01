@@ -1,49 +1,31 @@
 'use strict';
-const $ = (id) => document.getElementById(id);
-let password = null, generation = 0;
-const brl = new Intl.NumberFormat('pt-BR', {style: 'currency', currency: 'BRL'});
-const number = new Intl.NumberFormat('pt-BR', {maximumFractionDigits: 1});
-const gb = (n) => `${number.format(n / 1e9)} GB`;
-const fmt = (v) => v ? new Date(v).toLocaleString('pt-BR', {timeZone:'America/Fortaleza'}) : 'Não registrado';
-const court = (v) => `Quadra ${v.slice(-2)}`;
-const statuses = {pending_payment:'Aguardando pagamento',paid:'Pagamento simulado',processing:'Processando',ready:'Pronto',failed:'Falha no processamento',expired:'Expirado'};
-const deliveries = {combined:'Compilado',individual:'Individual',both:'Ambos'};
-function el(tag, text, cls) { const n = document.createElement(tag); if (text !== undefined) n.textContent = text; if(cls) n.className=cls; return n; }
-function render(d) {
-  $('updated').textContent = `Atualizado: ${fmt(d.as_of)}`;
-  $('total').textContent = number.format(Object.values(d.counts).reduce((a,b)=>a+b,0));
-  $('revenue').textContent = brl.format(d.simulated_paid_cents/100);
-  $('pending').textContent = d.counts.pending_payment;
-  $('ready').textContent = d.counts.ready;
-  $('courts').replaceChildren(...d.cameras.map(c=>{const node=el('article',undefined,'court');node.append(el('strong',court(c.court)),el('p',c.recent_segment?'Segmento recente':'Sem segmento recente',c.recent_segment?'recent':''),el('p',fmt(c.last_segment_at)));return node;}));
-  $('diskText').textContent = `${gb(d.disk.free)} livres de ${gb(d.disk.total)}`;
-  $('disk').value = d.disk.total ? 100*d.disk.used/d.disk.total : 0;
-  $('maintenance').textContent = `Última manutenção concluída: ${d.last_maintenance ? d.last_maintenance.split('-').reverse().join('/') : 'Não registrada'}`;
-  $('orderCount').textContent = `Exibindo ${d.orders.length} pedidos mais recentes. Todos em ambiente de teste.`;
-  $('orders').replaceChildren(...d.orders.map(o=>{const node=el('article',undefined,'order'), top=el('div',undefined,'order-top');top.append(el('strong',court(o.court)),el('strong',brl.format(o.price_cents/100)));node.append(top,el('p',statuses[o.status]||o.status,'status'),el('p',`${o.mode==='full_hour'?'Hora completa':'Replay'} · ${deliveries[o.delivery]||o.delivery} · ${number.format(o.duration_seconds)} s`),el('p',fmt(o.created_at)),el('p',`Pedido ${o.id}`));return node;}));
-  if(!d.orders.length) $('orders').append(el('p','Nenhum pedido registrado.','muted'));
-  const rows=[['Gravação padrão',`${d.defaults.start} – ${d.defaults.end}`],['Retenção',`${d.defaults.retention_days} dias`],['Manutenção',d.defaults.maintenance]];
-  $('defaults').replaceChildren(...rows.flatMap(([a,b])=>[el('dt',a),el('dd',b)]));
-}
-function logout() {
-  ++generation; password=null; $('password').value=''; $('dashboard').hidden=true; $('logout').hidden=true; $('login').hidden=false;
-  for(const id of ['courts','orders','defaults']) $(id).replaceChildren();
-  for(const id of ['updated','total','revenue','pending','ready','diskText','maintenance','orderCount']) $(id).textContent='';
-  $('disk').value=0; $('notice').textContent=''; $('refresh').disabled=false; $('loginForm').querySelector('button').disabled=false;
-}
-async function refresh() {
-  const request=++generation, secret=password;
-  $('refresh').disabled=true; $('loginForm').querySelector('button').disabled=true;
-  $('notice').textContent='Consultando dados…';
-  try {
-    const res=await fetch('/api/admin/overview',{headers:{Authorization:`Bearer ${secret}`},cache:'no-store'});
-    if(request!==generation) return;
-    if(res.status===401||res.status===404){logout();$('notice').textContent='Senha inválida ou painel desativado.';return;}
-    if(!res.ok) throw new Error(res.status===503?'Manutenção em andamento. Tente novamente.':'Não foi possível consultar o painel.');
-    const data=await res.json();if(request!==generation)return;
-    render(data);$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;$('notice').textContent='';
-  } catch(e) {if(request===generation) $('notice').textContent=e.message||'Falha de conexão.';}
-  finally {if(request===generation){$('refresh').disabled=false;$('loginForm').querySelector('button').disabled=false;}}
-}
-$('loginForm').addEventListener('submit',e=>{e.preventDefault();password=$('password').value;$('password').value='';refresh();});
-$('refresh').addEventListener('click',refresh);$('logout').addEventListener('click',logout);
+const $=id=>document.getElementById(id);
+let generation=0, page=1, dirty=false, filters=new URLSearchParams();
+const brl=new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'});
+const number=new Intl.NumberFormat('pt-BR',{maximumFractionDigits:1});
+const gb=n=>Number.isFinite(n)&&n>=0?`${number.format(n/1e9)} GB`:'Indisponível';
+const fmt=v=>v?new Date(v).toLocaleString('pt-BR',{timeZone:'America/Fortaleza'}):'Não registrado';
+const court=v=>`Quadra ${v.slice(-2)}`;
+const statuses={pending_payment:'Aguardando pagamento',paid:'Pagamento simulado',processing:'Processando',ready:'Pronto',failed:'Falha no processamento',expired:'Expirado'};
+const deliveries={combined:'Compilado',individual:'Individual',both:'Ambos'};
+function el(tag,text,cls){const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(cls)n.className=cls;return n;}
+function clear(){++generation;dirty=false;page=1;filters=new URLSearchParams();$('filters').reset();$('settingsForm').reset();$('password').value='';$('dashboard').hidden=true;$('logout').hidden=true;$('login').hidden=false;$('detail').hidden=true;for(const id of ['courts','orders','detailBody'])$(id).replaceChildren();for(const id of ['updated','total','revenue','pending','ready','diskText','maintenance','orderCount','settingsNotice','page'])$(id).textContent='';$('disk').value=0;}
+async function api(path,options={}){const g=generation;const res=await fetch('/api/admin/'+path,{cache:'no-store',credentials:'same-origin',...options,headers:{'Content-Type':'application/json',...(options.headers||{})}});if(g!==generation)throw new Error('Consulta cancelada.');const data=await res.json();if(!res.ok){if(res.status===401&&path!=='login')clear();throw new Error(typeof data.detail==='string'?data.detail:'Não foi possível concluir a operação.');}return data;}
+function render(d){$('updated').textContent=`Atualizado: ${fmt(d.as_of)}`;$('total').textContent=number.format(Object.values(d.counts).reduce((a,b)=>a+b,0));$('revenue').textContent=brl.format(d.simulated_paid_cents/100);$('pending').textContent=d.counts.pending_payment;$('ready').textContent=d.counts.ready;
+$('courts').replaceChildren(...d.cameras.map(c=>{const n=el('article',undefined,'court');n.append(el('strong',court(c.court)),el('p',c.recent_segment?'Segmento recente':'Sem segmento recente',c.recent_segment?'recent':''),el('p',fmt(c.last_segment_at)));return n;}));
+const {free_bytes:f,total_bytes:t,used_bytes:u}=d.disk;$('diskText').textContent=Number.isFinite(f)&&Number.isFinite(t)?`${gb(f)} livres de ${gb(t)}`:'Dados do disco indisponíveis';$('disk').value=Number.isFinite(u)&&t>0?Math.max(0,Math.min(100,100*u/t)):0;$('maintenance').textContent=`Última manutenção concluída: ${d.last_maintenance?d.last_maintenance.split('-').reverse().join('/'):'Não registrada'}`;
+if(!dirty){$('start').value=d.defaults.start;$('end').value=d.defaults.end;$('maintenanceTime').value=d.defaults.maintenance;}}
+function orderNode(o){const n=el('article',undefined,'order'),top=el('div',undefined,'order-top');top.append(el('strong',court(o.court)),el('strong',brl.format(o.price_cents/100)));const button=el('button','Ver detalhes');button.type='button';button.addEventListener('click',()=>showDetail(o.id));n.append(top,el('p',statuses[o.status]||o.status,'status'),el('p',`${o.mode==='full_hour'?'Hora completa':'Replay'} · ${deliveries[o.delivery]||o.delivery} · ${number.format(o.duration_seconds)} s`),el('p',fmt(o.created_at)),button);return n;}
+async function loadOrders(){const q=new URLSearchParams(filters);q.set('page',String(page));const data=await api('orders?'+q);$('orderCount').textContent=`${data.total} pedido(s) · ${brl.format(data.simulated_paid_cents/100)} em pagamentos simulados no filtro`;$('orders').replaceChildren(...data.orders.map(orderNode));if(!data.orders.length)$('orders').append(el('p','Nenhum pedido encontrado.','muted'));const max=Math.max(1,Math.ceil(data.total/data.page_size));$('page').textContent=`${page} / ${max}`;$('prev').disabled=page<=1;$('next').disabled=page>=max;}
+async function showDetail(id){try{const d=await api('orders/'+encodeURIComponent(id));const body=$('detailBody');body.replaceChildren(el('p',`Pedido: ${d.id}`),el('p',`${court(d.court)} · ${statuses[d.status]||d.status}`),el('p',`Criado: ${fmt(d.created_at)}`),el('p',`${brl.format(d.price_cents/100)} · ${deliveries[d.delivery]||d.delivery} · ${number.format(d.duration_seconds)} s`));for(const r of d.ranges||[])body.append(el('p',`${fmt(r.start)} – ${fmt(r.end)}`));$('detail').hidden=false;$('detail').scrollIntoView({block:'nearest'});}catch(e){$('notice').textContent=e.message;}}
+async function refresh(){try{const d=await api('overview');render(d);$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;await loadOrders();$('notice').textContent='';}catch(e){$('notice').textContent=e.message;}}
+$('loginForm').addEventListener('submit',async e=>{e.preventDefault();const btn=e.currentTarget.querySelector('button');btn.disabled=true;try{await api('login',{method:'POST',body:JSON.stringify({password:$('password').value})});$('password').value='';await refresh();}catch(e){$('notice').textContent=e.message;$('password').value='';}finally{btn.disabled=false;}});
+$('logout').addEventListener('click',async()=>{try{await api('logout',{method:'POST'});clear();$('notice').textContent='Sessão encerrada.';}catch(e){$('notice').textContent=e.message;}});
+$('refresh').addEventListener('click',refresh);
+$('settingsForm').addEventListener('input',()=>{dirty=true;});
+$('settingsForm').addEventListener('submit',async e=>{e.preventDefault();try{await api('settings',{method:'PUT',body:JSON.stringify({start:$('start').value,end:$('end').value,maintenance:$('maintenanceTime').value})});dirty=false;$('settingsNotice').textContent='Horários salvos. Serviços programados atualizam automaticamente.';await refresh();}catch(e){$('settingsNotice').textContent=e.message;}});
+$('filters').addEventListener('submit',e=>{e.preventDefault();filters=new URLSearchParams();for(const [key,id] of [['start','from'],['end','to'],['court','filterCourt'],['status','filterStatus']])if($(id).value)filters.set(key,$(id).value);page=1;$('detail').hidden=true;loadOrders().catch(e=>$('notice').textContent=e.message);});
+for(const [id,delta] of [['prev',-1],['next',1]])$(id).addEventListener('click',()=>{page+=delta;loadOrders().catch(e=>{page-=delta;$('notice').textContent=e.message;});});
+$('closeDetail').addEventListener('click',()=>{$('detail').hidden=true;$('detailBody').replaceChildren();});
+// Restore a still-valid HttpOnly session after a refresh; no password in JS storage.
+api('overview').then(d=>{render(d);$('login').hidden=true;$('dashboard').hidden=false;$('logout').hidden=false;return loadOrders();}).catch(()=>{});

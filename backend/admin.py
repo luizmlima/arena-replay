@@ -14,7 +14,8 @@ from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 
 from backend.orders import OrderStore
-from recorder.continuous import ARENA_ZONE, COURTS
+from recorder.continuous import ARENA_ZONE, COURTS, RecordingWindow, parse_wall_time
+from recorder.settings import load_settings
 
 ASSETS = Path(__file__).resolve().parent / 'admin_ui'
 STATUSES = ('pending_payment', 'paid', 'processing', 'ready', 'failed', 'expired')
@@ -54,6 +55,7 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
     now = now or datetime.now(UTC)
     local = now.astimezone(ARENA_ZONE)
     disk = shutil.disk_usage(storage)
+    settings = load_settings(storage)
     with store.connection() as db:
         db.execute('BEGIN')
         counts = {status: 0 for status in STATUSES}
@@ -86,38 +88,6 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
             'simulated_paid_cents': sum(amounts[s] for s in ('paid', 'processing', 'ready', 'failed')),
             'disk': {'total_bytes': disk.total, 'used_bytes': disk.used, 'free_bytes': disk.free},
             'cameras': cameras, 'last_maintenance': last_maintenance,
-            'defaults': {'start': '18:00', 'end': '00:00', 'retention_days': 7, 'maintenance': '04:00',
-                         'within_recording_window': local.time() >= time(18)}}
+            'defaults': settings.payload() | {'within_recording_window': RecordingWindow(parse_wall_time(settings.start), parse_wall_time(settings.end)).includes(now)}}
 
 
-def register_admin(app: FastAPI, storage: Path, order_store: Callable[[], OrderStore], password: str | None) -> None:
-    # Explicit opt-in; never use a default password. Do not expose beyond loopback.
-    enabled = bool(password and len(password) >= 16)
-
-    def require_admin(authorization: str | None):
-        if not enabled:
-            raise HTTPException(404, 'Admin disabled', headers={'Cache-Control': 'no-store'})
-        if not authorization or not hmac.compare_digest(authorization.encode('utf-8'), ('Bearer ' + password).encode('utf-8')):
-            raise HTTPException(401, 'Invalid admin credentials', headers={'Cache-Control': 'no-store'})
-
-    def asset(name: str, media_type: str):
-        if not enabled:
-            raise HTTPException(404, 'Admin disabled')
-        return FileResponse(ASSETS / name, media_type=media_type, headers=SECURITY)
-
-    @app.get('/admin', include_in_schema=False)
-    def admin_page():
-        return asset('index.html', 'text/html')
-
-    @app.get('/admin/app.js', include_in_schema=False)
-    def admin_script():
-        return asset('app.js', 'text/javascript')
-
-    @app.get('/admin/style.css', include_in_schema=False)
-    def admin_style():
-        return asset('style.css', 'text/css')
-
-    @app.get('/api/admin/overview', include_in_schema=False)
-    def overview(authorization: str | None = Header(default=None), limit: int = Query(30, ge=1, le=100)):
-        require_admin(authorization)
-        return JSONResponse(snapshot(storage, order_store(), limit), headers=SECURITY)

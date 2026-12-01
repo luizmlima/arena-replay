@@ -7,10 +7,19 @@ from fastapi.testclient import TestClient
 
 from backend.admin import last_segment, snapshot
 from backend.main import create_app
+from backend.admin_server import create_admin_app
+from backend.admin_auth import provision
 from backend.orders import OrderStore
 
 PASSWORD = 'local-admin-test-1234'
-AUTH = {'Authorization': 'Bearer ' + PASSWORD}
+AUTH = {'Origin':'http://testserver'}
+
+def admin(tmp_path):
+    provision(tmp_path,PASSWORD)
+    return TestClient(create_admin_app(tmp_path,testing=True))
+
+def login(client):
+    return client.post('/api/admin/login',headers=AUTH,json={'password':PASSWORD})
 
 
 def test_admin_disabled(tmp_path, monkeypatch):
@@ -26,20 +35,20 @@ def test_short_password_disabled(tmp_path, monkeypatch):
 
 
 def test_admin_auth_and_assets(tmp_path, monkeypatch):
-    monkeypatch.setenv('ARENA_ADMIN_PASSWORD', PASSWORD)
-    client = TestClient(create_app(tmp_path))
-    assert client.get('/api/admin/overview').status_code == 401
-    assert client.get('/api/admin/overview', headers={'Authorization': 'Bearer wrong'}).status_code == 401
-    for path in ['/admin', '/admin/app.js', '/admin/style.css']:
-        result = client.get(path)
-        assert result.status_code == 200
-        assert PASSWORD not in result.text
-        assert result.headers['cache-control'] == 'no-store'
-    result = client.get('/api/admin/overview', headers=AUTH)
-    assert result.status_code == 200
-    assert len(result.json()['cameras']) == 4
-    assert result.headers['cache-control'] == 'no-store'
-    assert client.get('/api/admin/overview?limit=101', headers=AUTH).status_code == 422
+    client=admin(tmp_path)
+    assert client.get('/api/admin/overview').status_code==401
+    assert client.post('/api/admin/login',json={'password':PASSWORD}).status_code==403
+    for path in ['/admin','/admin/app.js','/admin/style.css']:
+        result=client.get(path)
+        assert result.status_code==200 and PASSWORD not in result.text
+        assert result.headers['cache-control']=='no-store'
+    result=login(client)
+    assert result.status_code==200 and 'HttpOnly' in result.headers['set-cookie']
+    result=client.get('/api/admin/overview')
+    assert result.status_code==200 and len(result.json()['cameras'])==4
+    assert result.json()['disk']['total_bytes']>0
+    assert client.post('/api/admin/logout',headers=AUTH).status_code==200
+    assert client.get('/api/admin/overview').status_code==401
 
 
 def make_order(store, status):
@@ -56,11 +65,13 @@ def test_admin_counts_no_credentials(tmp_path, monkeypatch):
     monkeypatch.setenv('ARENA_ADMIN_PASSWORD', PASSWORD)
     store = OrderStore(tmp_path/'database'/'orders.sqlite3')
     tokens = [make_order(store,s)[0] for s in ['pending_payment','ready','failed','expired']]
-    response = TestClient(create_app(tmp_path)).get('/api/admin/overview?limit=2', headers=AUTH)
+    client=admin(tmp_path)
+    assert login(client).status_code==200
+    response=client.get('/api/admin/overview')
     d=response.json()
     assert d['simulated_paid_cents']==1000
     assert sum(d['counts'].values())==4
-    assert len(d['orders'])==2
+    assert len(d['orders'])==4
     assert d['counts']['pending_payment']==1
     assert 'token_hash' not in response.text and 'ranges' not in response.text
     for token in tokens:
