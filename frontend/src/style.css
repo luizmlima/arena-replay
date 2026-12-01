@@ -59,3 +59,5 @@
 .downloadFiles{display:grid;gap:.65rem;min-width:0}
 .downloadFile{display:flex;align-items:center;min-height:48px;padding:.7rem .85rem;border-radius:.65rem;background:#e2efcd;color:#173a30;font-weight:700;text-decoration:none;overflow-wrap:anywhere}
 .downloadFile:focus-visible{outline:2px solid #173a30;outline-offset:2px}
+
+.selectionHint{padding:.75rem;border-radius:.5rem;background:#e5eed8;color:#203c2c;font-size:.875rem;line-height:1.45;overflow-wrap:anywhere;}

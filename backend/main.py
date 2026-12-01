@@ -130,6 +130,15 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         except (ValueError, OverflowError) as exc:
             raise HTTPException(422, str(exc)) from None
 
+    def effective_mode(mode, ordered):
+        # Keep the clock-hour product identical to the explicit full-hour button.
+        if len(ordered) == 1:
+            a, b = ordered[0]
+            local = a.astimezone(ARENA_ZONE)
+            if b - a == timedelta(hours=1) and not (local.minute or local.second or local.microsecond):
+                return 'full_hour'
+        return mode
+
     @app.get('/api/health')
     def health():
         return {'status': 'ok'}
@@ -159,7 +168,8 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         ordered = validate(catalog(court), request.ranges)
         elapsed = sum((end - start for start, end in ordered), timedelta())
         micros = elapsed // timedelta(microseconds=1)
-        if request.mode == 'full_hour':
+        mode = effective_mode(request.mode, ordered)
+        if mode == 'full_hour':
             start = ordered[0][0].astimezone(ARENA_ZONE)
             if len(ordered) != 1 or elapsed != timedelta(hours=1) or start.minute or start.second or start.microsecond:
                 raise HTTPException(422, 'Full hour must be one complete clock-hour block.')
@@ -168,7 +178,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             if elapsed > timedelta(hours=1):
                 raise HTTPException(422, 'Replay selections are limited to 60 minutes in this prototype.')
             cents = max(500, int((Decimal(micros) * 500 / 60_000_000).quantize(Decimal('1'), rounding=ROUND_HALF_UP)))
-        return {'mode': request.mode, 'duration_seconds': micros / 1_000_000, 'price_cents': cents, 'currency': 'BRL'}
+        return {'mode': mode, 'duration_seconds': micros / 1_000_000, 'price_cents': cents, 'currency': 'BRL'}
 
     @app.post('/api/courts/{court}/orders', status_code=201)
     def create_order(court: str, request: OrderRequest, x_order_token: UUID4 = Header()):
@@ -180,10 +190,20 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             ordered = sorted((utc(r.start), utc(r.end)) for r in request.ranges)
         except (ValueError, OverflowError) as exc:
             raise HTTPException(422, str(exc)) from None
-        selection = {'court': court, 'mode': request.mode, 'delivery': request.delivery,
-                     'ranges': [{'start': a.isoformat(), 'end': b.isoformat()} for a, b in ordered]}
+        original = {'court': court, 'mode': request.mode, 'delivery': request.delivery,
+                    'ranges': [{'start': a.isoformat(), 'end': b.isoformat()} for a, b in ordered]}
+        mode = effective_mode(request.mode, ordered)
+        selection = original | {'mode': mode, 'delivery': 'combined' if mode == 'full_hour' else request.delivery}
         try:
             store = order_store()
+            # Preserve already-issued legacy replay orders and their original price.
+            if original != selection:
+                try:
+                    existing = store.existing(x_order_token, original)
+                except OrderConflict:
+                    existing = None
+                if existing is not None:
+                    return existing
             existing = store.existing(x_order_token, selection)
             if existing is not None:
                 return existing

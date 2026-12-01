@@ -13,6 +13,7 @@ from recorder.continuous import ARENA_ZONE
 from recorder.storage_lock import StorageBusy, storage_lock
 from recorder.storage_manager import apply_plan, run
 from recorder.settings import Settings, load_settings, minutes
+from recorder.backup import snapshot_locked
 
 LOG = logging.getLogger(__name__)
 MARKER = '.maintenance-last-success'
@@ -52,6 +53,8 @@ def daily_tick(storage: Path, now: datetime) -> str:
                 last = date.fromisoformat(marker.read_text().strip())
                 if last >= today:
                     return 'already_done'
+            backup = snapshot_locked(storage, now, today)
+            LOG.info('Verified daily backup: %s', backup.name)
             items = apply_plan(storage, now, 7, True)
             # Atomic checkpoint only after successful deletion of the complete plan.
             with NamedTemporaryFile(mode='w', dir=storage, prefix='.maintenance-', delete=False) as f:

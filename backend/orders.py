@@ -19,6 +19,12 @@ class OrderConflict(ValueError):
 class OrderStore:
     def __init__(self, path: Path):
         self.path = path
+        if path.name == 'orders.sqlite3' and path.parent.name == 'database':
+            from recorder.backup import candidates, RESTORE_MARKER
+            if (path.parent.parent/RESTORE_MARKER).exists():
+                raise ValueError('Interrupted database restore. Complete recovery before starting.')
+            if not path.exists() and candidates(path.parent.parent):
+                raise ValueError('Database missing but backups exist. Stop services and restore a verified backup before starting.')
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.with_suffix('.init.lock').open('a') as guard, self.connection() as db:
             fcntl.flock(guard, fcntl.LOCK_EX)

@@ -17,6 +17,7 @@ from backend.orders import OrderStore
 from recorder.continuous import ARENA_ZONE, COURTS, RecordingWindow, parse_wall_time
 from recorder.settings import load_settings
 from recorder.health import read_health
+from recorder.backup import backup_status
 
 ASSETS = Path(__file__).resolve().parent / 'admin_ui'
 STATUSES = ('pending_payment', 'paid', 'processing', 'ready', 'failed', 'expired')
@@ -90,7 +91,7 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
     return {'as_of': local.isoformat(), 'orders': orders, 'counts': counts,
             'simulated_paid_cents': sum(amounts[s] for s in ('paid', 'processing', 'ready', 'failed')),
             'disk': {'total_bytes': disk.total, 'used_bytes': disk.used, 'free_bytes': disk.free},
-            'cameras': cameras, 'last_maintenance': last_maintenance,
+            'cameras': cameras, 'last_maintenance': last_maintenance, 'backup': backup_status(storage),
             'defaults': settings.payload() | {'within_recording_window': RecordingWindow(parse_wall_time(settings.start), parse_wall_time(settings.end)).includes(now)}}
 
 

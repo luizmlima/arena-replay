@@ -148,3 +148,34 @@ def test_concurrent_initialization_reuses_store(tmp_path, monkeypatch):
     with sqlite3.connect(tmp_path / 'database' / 'orders.sqlite3') as db:
         assert db.execute('SELECT count(*) FROM orders').fetchone()[0] == 8
         assert db.execute('PRAGMA journal_mode').fetchone()[0] == 'wal'
+
+
+def test_auto_full_hour_authoritative_and_idempotent(setup):
+    _,client=setup
+    token=str(uuid4())
+    body={'mode':'replay','ranges':[rng(0,3600)]}
+    quote=client.post('/api/courts/court01/quote',json=body).json()
+    assert quote['mode']=='full_hour' and quote['price_cents']==5000
+    result=create(client,token,**body,delivery='individual')
+    assert result.status_code==201
+    order=result.json()
+    assert order['mode']=='full_hour' and order['delivery']=='combined' and order['price_cents']==5000
+    assert create(client,token,**body,delivery='individual').json()==order
+    assert create(client,token,mode='full_hour',ranges=body['ranges'],delivery='combined').json()==order
+
+
+def test_unaligned_and_disjoint_hour_are_not_full_hour(setup):
+    _,client=setup
+    for ranges in ([rng(1,3601)],[rng(0,1800),rng(1801,3601)]):
+        q=client.post('/api/courts/court01/quote',json={'ranges':ranges}).json()
+        assert q['mode']=='replay' and q['price_cents']==30000
+
+
+def test_legacy_hour_order_retry_keeps_original_price(setup):
+    from backend.orders import OrderStore
+    from uuid import UUID
+    root,client=setup
+    token=uuid4()
+    selection={'court':'court01','mode':'replay','delivery':'both','ranges':[rng(0,3600)]}
+    previous=OrderStore(root/'database'/'orders.sqlite3').create(token,selection,{'duration_seconds':3600,'price_cents':30000,'currency':'BRL'})
+    assert create(client,str(token),mode='replay',ranges=selection['ranges'],delivery='both').json()==previous

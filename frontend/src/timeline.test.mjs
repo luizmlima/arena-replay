@@ -5,3 +5,7 @@ test('adjacent selections do not overlap',()=>{assert.equal(overlaps({start:0,en
 test('request timestamps preserve instant',()=>assert.equal(requestRanges([{start:0,end:1000}])[0].end,'1970-01-01T00:00:01.000Z'));
 
 test('only an uninterrupted complete hour reaches 3600 seconds',()=>{const start=Date.parse('2026-11-29T18:00:00-03:00');const segments=Array.from({length:60},(_,i)=>({start:new Date(start+i*60000).toISOString(),end:new Date(start+(i+1)*60000).toISOString()}));assert.equal(windows(segments).length,1);assert.equal(lengthSeconds(windows(segments)),3600);assert.ok(windows(segments.filter((_,i)=>i!==20)).every(w=>lengthSeconds([w])<3600));});
+
+import {isFullHour,conflictingRange} from './timeline.mjs';
+test('full hour must be a single aligned block, not just 60 minutes',()=>{const start=Date.parse('2026-11-29T18:00:00-03:00');assert.equal(isFullHour({start,end:start+3600000}),true);assert.equal(isFullHour({start:start+1000,end:start+3601000}),false);assert.equal(isFullHour({start,end:start+3599000}),false);});
+test('overlap finds the conflicting clip and permits touching boundaries',()=>{const clip={start:10000,end:20000};assert.equal(conflictingRange([clip],{start:0,end:10000}),undefined);assert.equal(conflictingRange([clip],{start:15000,end:30000}),clip);assert.equal(conflictingRange([clip],clip),clip);});

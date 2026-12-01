@@ -14,3 +14,7 @@ export function windows(segments) {
 export const overlaps=(a,b)=>a.start<b.end&&b.start<a.end;
 export const lengthSeconds=(ranges)=>ranges.reduce((total,r)=>total+(r.end-r.start)/1000,0);
 export const requestRanges=(ranges)=>ranges.map(r=>({start:iso(r.start),end:iso(r.end)}));
+
+// Only an exact, uninterrupted clock-hour is eligible for the discounted product.
+export const isFullHour=(range)=>range.end-range.start===3600000 && range.start%3600000===0;
+export const conflictingRange=(ranges,range)=>ranges.find(r=>overlaps(r,range));
