@@ -1,4 +1,4 @@
-"""Offline retention: dry-run by default; preserve paid/unresolved orders and purchased files."""
+"""Coordinated retention: dry-run by default; preserve paid/unresolved orders and purchased files."""
 from __future__ import annotations
 import argparse
 import csv
@@ -131,25 +131,30 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
     return result
 
 
+def apply_plan(storage: Path, now: datetime, days: int, apply: bool) -> list[Candidate]:
+    """Caller must hold the exclusive storage lock."""
+    items = plan(storage, now, days)
+    for item in items:
+        LOG.info('%s %s %s (%d bytes)', 'DELETE' if apply else 'WOULD DELETE', item.kind, item.path, item.size)
+        if apply:
+            if item.kind == 'recording':
+                shutil.rmtree(item.path)
+            else:
+                item.path.unlink()
+    return items
+
+
 def run(storage: Path, *, apply: bool = False, days: int = 7, now: datetime | None = None) -> list[Candidate]:
     storage = storage.resolve()
     with storage_lock(storage, exclusive=True):
-        items = plan(storage, now or datetime.now(UTC), days)
-        for item in items:
-            LOG.info('%s %s %s (%d bytes)', 'DELETE' if apply else 'WOULD DELETE', item.kind, item.path, item.size)
-            if apply:
-                if item.kind == 'recording':
-                    shutil.rmtree(item.path)
-                else:
-                    item.path.unlink()
-        return items
+        return apply_plan(storage, now or datetime.now(UTC), days, apply)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--storage', type=Path, default=Path('storage'))
     parser.add_argument('--days', type=int, default=7)
-    parser.add_argument('--apply', action='store_true', help='Actually delete eligible files; stop all services first')
+    parser.add_argument('--apply', action='store_true', help='Actually delete eligible files when storage is idle')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(message)s')
     try:

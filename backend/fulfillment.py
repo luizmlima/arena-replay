@@ -13,6 +13,7 @@ from uuid import UUID
 
 from backend.orders import OrderStore
 from recorder.catalog import export_ranges, load_catalog
+from recorder.storage_lock import StorageBusy, storage_lock
 
 log = logging.getLogger(__name__)
 
@@ -47,17 +48,20 @@ def fulfill(storage: Path, order: dict):
 def worker(storage: Path, store: OrderStore, stop: Event):
     while not stop.is_set():
         try:
-            order = store.claim()
+            with storage_lock(storage):
+                order = store.claim()
+                if order is not None:
+                    try:
+                        fulfill(storage, order)
+                    except Exception:
+                        log.exception('Fulfillment failed for %s', order['id'])
+                        store.finish(order['id'], False)
+                    else:
+                        store.finish(order['id'], True)
             if order is None:
                 stop.wait(0.3)
-                continue
-            try:
-                fulfill(storage, order)
-            except Exception:
-                log.exception('Fulfillment failed for %s', order['id'])
-                store.finish(order['id'], False)
-            else:
-                store.finish(order['id'], True)
+        except StorageBusy:
+            stop.wait(1)
         except Exception:
             log.exception('Worker database failure')
             stop.wait(2)

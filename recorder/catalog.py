@@ -211,15 +211,17 @@ def main() -> int:
             cmd.add_argument("--range", nargs=2, action="append", required=True, type=parse_timestamp, metavar=("START", "END"))
             cmd.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
+    from recorder.storage_lock import storage_lock
     try:
-        segments = load_catalog(args.root, args.court)
-        if args.action == "list":
-            for item in segments:
-                print(f"{item.start.astimezone(ARENA_ZONE).isoformat(timespec='microseconds')} -> "
-                      f"{item.end.astimezone(ARENA_ZONE).isoformat(timespec='microseconds')}  {item.path.name}")
-            print(f"{len(segments)} segments (estimated wall-clock timestamps)")
-        else:
-            print(export_ranges(segments, args.range, args.output))
+        with storage_lock(args.root.resolve().parent):
+            segments = load_catalog(args.root, args.court)
+            if args.action == "list":
+                for item in segments:
+                    print(f"{item.start.astimezone(ARENA_ZONE).isoformat(timespec='microseconds')} -> "
+                          f"{item.end.astimezone(ARENA_ZONE).isoformat(timespec='microseconds')}  {item.path.name}")
+                print(f"{len(segments)} segments (estimated wall-clock timestamps)")
+            else:
+                print(export_ranges(segments, args.range, args.output))
     except (CatalogError, RuntimeError, OSError) as exc:
         parser.exit(1, f"Catalog error: {exc}\n")
     return 0

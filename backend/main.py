@@ -1,5 +1,5 @@
 """Local-only API prototype. Do not expose to the public internet."""
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, ExitStack
 from datetime import date, datetime, timedelta
 from decimal import Decimal, ROUND_HALF_UP
 from pathlib import Path
@@ -11,7 +11,7 @@ import logging
 import os
 
 from fastapi import FastAPI, Header, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderConflict, OrderStore
@@ -19,7 +19,7 @@ from backend.fulfillment import Tickets, filenames, worker
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
 from video_worker import generate_preview
-from recorder.storage_lock import storage_lock
+from recorder.storage_lock import StorageBusy, storage_lock
 
 log = logging.getLogger(__name__)
 
@@ -46,23 +46,45 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
 
     @asynccontextmanager
     async def lifespan(app):
+        # Initialize and recover under a shared lock; do not pin storage while idle.
         with storage_lock(storage):
-            if not enabled:
-                yield
-                return
-            # Single Uvicorn process only; do not use --workers or --reload in this mode.
             store = order_store()
-            store.recover_interrupted()
-            stop = Event()
-            thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
-            thread.start()
-            try:
-                yield
-            finally:
-                stop.set()
-                thread.join()
+            if enabled:
+                store.recover_interrupted()
+        if not enabled:
+            yield
+            return
+        stop = Event()
+        thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
 
     app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan)
+
+    class StorageMiddleware:
+        def __init__(self, app):
+            self.app = app
+
+        async def __call__(self, scope, receive, send):
+            if scope['type'] != 'http' or not scope['path'].startswith('/api/'):
+                await self.app(scope, receive, send)
+                return
+            # ASGI-level guard lasts through streaming FileResponse, not just endpoint return.
+            with ExitStack() as stack:
+                try:
+                    stack.enter_context(storage_lock(storage))
+                except StorageBusy:
+                    response = JSONResponse({'detail': 'Maintenance in progress. Please retry.'}, status_code=503,
+                                            headers={'Retry-After': '5'})
+                    await response(scope, receive, send)
+                    return
+                await self.app(scope, receive, send)
+
+    app.add_middleware(StorageMiddleware)
     previews = storage / 'previews' / 'api'
     preview_lock = Lock()
     # Initialize the store only once per app, even on concurrent first requests.

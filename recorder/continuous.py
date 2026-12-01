@@ -9,12 +9,13 @@ import signal
 import subprocess
 import time
 from dataclasses import dataclass
+from contextlib import ExitStack
 from datetime import UTC, datetime, time as wall_time
 from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from recorder.storage_lock import storage_lock
+from recorder.storage_lock import StorageBusy, storage_lock
 
 LOG = logging.getLogger(__name__)
 COURTS = tuple(f"court{i:02d}" for i in range(1, 5))
@@ -185,14 +186,33 @@ def main() -> int:
 
     signal.signal(signal.SIGINT, stop)
     signal.signal(signal.SIGTERM, stop)
-    with storage_lock(root.parent):
+    # Keep a shared lock for the entire active recording window, including shutdown.
+    # Outside the window the recorder stays alive but does not pin storage.
+    guard = ExitStack()
+    held = False
+    try:
+        while not stopping:
+            now = datetime.now(UTC)
+            allowed = supervisor.window is None or supervisor.window.includes(now)
+            if allowed and not held:
+                try:
+                    guard.enter_context(storage_lock(root.parent))
+                    held = True
+                except StorageBusy:
+                    LOG.warning("Maintenance active; recording will retry in one second")
+                    time.sleep(1)
+                    continue
+            supervisor.tick(now)
+            if not allowed and held:
+                guard.close()
+                held = False
+            time.sleep(0.25)
+    finally:
         try:
-            while not stopping:
-                supervisor.tick(datetime.now(UTC))
-                time.sleep(0.25)
-        finally:
             shutdown(cameras)
-            LOG.info("Recorder stopped")
+        finally:
+            guard.close()
+        LOG.info("Recorder stopped")
     return 0
 
 
