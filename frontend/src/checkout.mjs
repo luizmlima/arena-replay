@@ -48,3 +48,28 @@ export async function requestFiles(entry, fetcher = fetch) {
   if (!Array.isArray(files) || files.some(f=>!f||typeof f.name!=='string'||typeof f.url!=='string'||!f.url.startsWith('/api/downloads/')||(f.size_bytes!==undefined&&(!Number.isSafeInteger(f.size_bytes)||f.size_bytes<=0)))) throw new Error('Resposta de download inválida.');
   return files;
 }
+
+// Match the original selection exactly, ignoring only ordering and ISO spelling.
+// An ambiguous network failure must never silently mint a second token.
+function selectionSignature(court,body){
+ return JSON.stringify([court,body.mode,body.delivery,body.ranges.map(r=>[Date.parse(r.start),Date.parse(r.end)]).sort((a,b)=>a[0]-b[0]||a[1]-b[1])]);
+}
+export function matchingEntry(entries,court,body){
+ const signature=selectionSignature(court,body);
+ return entries.find(e=>selectionSignature(e.court,e.body)===signature);
+}
+export function newOrderToken(source=crypto){
+ if(typeof source.randomUUID==='function')return source.randomUUID();
+ // randomUUID requires HTTPS; getRandomValues also works on a local HTTP QR pilot.
+ const bytes=source.getRandomValues(new Uint8Array(16));
+ bytes[6]=(bytes[6]&15)|64;bytes[8]=(bytes[8]&63)|128;
+ const hex=Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join('');
+ return `${hex.slice(0,8)}-${hex.slice(8,12)}-${hex.slice(12,16)}-${hex.slice(16,20)}-${hex.slice(20)}`;
+}
+/** @param {Storage} storage @param {string} court @param {any} body @param {()=>string} makeToken @param {string|null} replaceToken */
+export function reserveEntry(storage,court,body,makeToken=newOrderToken,replaceToken=null){
+ const entries=readSaved(storage),existing=matchingEntry(entries,court,body);
+ if(existing&&existing.token!==replaceToken)return {entry:existing,entries};
+ const entry={token:makeToken(),court,body,id:null};
+ return {entry,entries:saveEntry(storage,entries,entry)};
+}
