@@ -1,4 +1,5 @@
 import {useEffect,useRef,useState} from 'react';
+import DownloadFiles,{type DownloadFile} from './DownloadFiles';
 import {readSaved,saveEntry,requestOrder,paymentConfig,simulatePayment,requestFiles} from './checkout.mjs';
 
 type Mode='replay'|'full_hour';
@@ -14,8 +15,9 @@ const statuses:Record<string,string>={pending_payment:'Aguardando pagamento',pai
 export default function Checkout({court,mode,ranges,quote}:Props){
  const [entries,setEntries]=useState<Entry[]>([]),[active,setActive]=useState<Entry|null>(null),[order,setOrder]=useState<Order|null>(null),[delivery,setDelivery]=useState<Delivery>('combined'),[busy,setBusy]=useState(false),[error,setError]=useState(''),[storageOk,setStorageOk]=useState(false),[showHistory,setShowHistory]=useState(false);
  const [testEnabled,setTestEnabled]=useState(false);
- const [downloading,setDownloading]=useState(false);
- const [files,setFiles]=useState<{name:string;url:string}[]>([]);
+ const [loadingLinks,setLoadingLinks]=useState(false),[transferring,setTransferring]=useState(false);
+ const downloading=loadingLinks||transferring;
+ const [files,setFiles]=useState<DownloadFile[]>([]);
  const inFlight=useRef(false);
  const selectionKey=JSON.stringify([court,mode,ranges]);
  const previousSelection=useRef(selectionKey);
@@ -29,8 +31,8 @@ export default function Checkout({court,mode,ranges,quote}:Props){
  useEffect(()=>{setFiles([]);},[active?.id]);
  useEffect(()=>{
    if(!active?.id||!order||!['paid','processing'].includes(order.status))return;
-   let stopped=false;
-   const poll=async()=>{if(inFlight.current)return;try{const next:Order=await requestOrder(active);if(!stopped)setOrder(current=>current?.id===next.id?next:current);}catch{/* Manual refresh remains available. */}};
+   let stopped=false,polling=false;
+   const poll=async()=>{if(inFlight.current||polling)return;polling=true;try{const next:Order=await requestOrder(active);if(!stopped)setOrder(current=>current?.id===next.id?next:current);}catch{/* Manual refresh remains available. */}finally{polling=false;}};
    const timer=window.setInterval(()=>void poll(),2000);
    return()=>{stopped=true;window.clearInterval(timer);};
  },[active?.id,order?.status]);
@@ -41,14 +43,14 @@ export default function Checkout({court,mode,ranges,quote}:Props){
    finally{inFlight.current=false;setBusy(false);}
  }
  async function getFiles(entry:Entry){
-   if(downloading)return;setDownloading(true);setError('');
+   if(downloading)return;setLoadingLinks(true);setError('');
    try{setFiles(await requestFiles(entry));}
    catch(e){setError(e instanceof Error?e.message:'Não foi possível liberar os links.');}
-   finally{setDownloading(false);}
+   finally{setLoadingLinks(false);}
  }
  function persist(entry:Entry){const next:Entry[]=saveEntry(localStorage,readSaved(localStorage),entry);setEntries(next);}
  async function load(entry:Entry){
-   if(inFlight.current)return;inFlight.current=true;setBusy(true);setError('');setActive(entry);setOrder(null);setFiles([]);
+   if(inFlight.current||downloading)return;inFlight.current=true;setBusy(true);setError('');setActive(entry);setOrder(null);setFiles([]);
    try {const result:Order=await requestOrder(entry);const updated={...entry,id:result.id};setOrder(result);setActive(updated);persist(updated);}
    catch(e){setError(e instanceof Error?e.message:'Não foi possível concluir.');}
    finally{inFlight.current=false;setBusy(false);}
@@ -65,8 +67,8 @@ export default function Checkout({court,mode,ranges,quote}:Props){
    {active?<section className="orderSummary" aria-label="Pedido">
      <p className="eyebrow">SEU PEDIDO</p><h3>{order?statuses[order.status]??order.status:busy?'Consultando pedido…':active.id?'Pedido salvo · consulta indisponível':'Pedido pendente de envio'}</h3>
      {order?<><p className="orderNumber">Pedido {order.id.slice(0,8)}</p><dl><dt>Quadra</dt><dd>{order.court.replace('court','')}</dd><dt>Entrega</dt><dd>{labels[order.delivery]}</dd><dt>Total confirmado</dt><dd>{money(order.price_cents)}</dd></dl>{order.status==='pending_payment'&&<><button className="primary" disabled={busy||!testEnabled} onClick={()=>void pay(active)}>{busy?'Confirmando…':testEnabled?'Simular pagamento':'Pagamento em breve'}</button><small>Ambiente de teste. Nenhuma cobrança real.</small></>}
-     {['paid','processing'].includes(order.status)&&<p role="status">Preparando seus vídeos. Você pode sair e voltar pelo menu Meus pedidos.</p>}
-     {order.status==='ready'&&<><button className="primary" disabled={downloading||busy} onClick={()=>void getFiles(active)}>{downloading?'Carregando…':files.length?'Renovar links de download':'Liberar downloads'}</button>{files.length>0&&<div className="downloadFiles">{files.map(f=><a key={f.name} className="downloadFile" href={f.url} download referrerPolicy="no-referrer">Baixar {f.name}</a>)}<small>Links válidos por 10 minutos. Se expirarem, renove acima.</small></div>}</>}
+     {['paid','processing','ready'].includes(order.status)&&<ol className="orderSteps" aria-label="Etapas do pedido"><li className="done">Pagamento confirmado</li><li className={order.status==='ready'?'done':order.status==='processing'?'working':'waiting'}>{order.status==='paid'?'Aguardando processamento':order.status==='ready'?'Vídeos preparados':'Preparando seus vídeos…'}</li><li className={order.status==='ready'?'done':'waiting'}>Disponível para download</li></ol>}{['paid','processing'].includes(order.status)&&<small role="status">Você pode sair e voltar pelo menu Meus pedidos.</small>}
+     {order.status==='ready'&&<><button className="primary" disabled={downloading||busy} onClick={()=>void getFiles(active)}>{loadingLinks?'Carregando…':files.length?'Renovar links de download':'Liberar downloads'}</button>{files.length>0&&<DownloadFiles key={order.id} files={files} onBusy={setTransferring}/>}</>}
      {order.status==='failed'&&<p className="error" role="alert">Não foi possível preparar os vídeos. Nenhuma cobrança real foi feita. Consulte os logs do servidor.</p>}</>:<><small>A seleção original foi guardada neste aparelho. Você pode tentar novamente sem duplicar o pedido.</small><button className="primary" disabled={busy} onClick={()=>void load(active)}>{busy?'Consultando…':active.id?'Consultar novamente':'Tentar envio'}</button></>}
      {order&&<button className="secondary" disabled={busy||downloading} onClick={()=>void load(active)}>Atualizar status</button>}
      <button className="quiet" disabled={busy||downloading} onClick={newPurchase}>Voltar à seleção / nova compra</button>

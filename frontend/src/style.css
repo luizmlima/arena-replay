@@ -61,3 +61,12 @@
 .downloadFile:focus-visible{outline:2px solid #173a30;outline-offset:2px}
 
 .selectionHint{padding:.75rem;border-radius:.5rem;background:#e5eed8;color:#203c2c;font-size:.875rem;line-height:1.45;overflow-wrap:anywhere;}
+
+.actions .primary:disabled{background:#e3e6e1;color:#626a64;border-color:#cdd3cd;opacity:1;cursor:not-allowed;box-shadow:none}
+
+/* Download: compact cards, real bytes, full-width touch actions. */
+.downloadCard{display:grid;gap:9px;min-width:0;padding:12px;border:1px solid var(--border);border-radius:12px;background:#fff}
+.downloadHeading{display:flex;align-items:center;gap:10px;min-width:0}.downloadHeading>div{display:grid;gap:3px;min-width:0}.downloadHeading strong{font-size:15px;overflow-wrap:anywhere}.downloadIcon{display:grid;place-items:center;flex:0 0 40px;height:40px;background:#e8f4d3;color:#244d33;border-radius:9px;font-size:24px;font-weight:800}
+.downloadCard button,.downloadCard a{width:100%;min-height:48px;justify-content:center;text-align:center;box-sizing:border-box}.downloadCard a[aria-disabled=true]{opacity:.5;pointer-events:none}.nativeDownload{background:#f5f8f1;border:1px solid var(--border);font-size:13px}
+.transferProgress{display:grid;gap:8px;min-width:0}.transferLine{display:flex;align-items:baseline;justify-content:space-between;gap:5px;flex-wrap:wrap;font-size:13px;font-variant-numeric:tabular-nums}.transferLine b{color:#244d33;font-size:16px}.transferProgress progress{width:100%;height:12px;appearance:none;border:0;border-radius:99px;overflow:hidden;background:#e7ece3;accent-color:#456d36}.transferProgress progress::-webkit-progress-bar{background:#e7ece3;border-radius:99px}.transferProgress progress::-webkit-progress-value{background:#456d36;border-radius:99px}.transferProgress progress::-moz-progress-bar{background:#456d36;border-radius:99px}
+.orderSteps{list-style:none;display:grid;gap:10px;padding:10px 0;margin:0;font-size:13px}.orderSteps li{display:flex;align-items:center;gap:9px}.orderSteps li:before{content:'○';display:grid;place-items:center;width:24px;height:24px;border-radius:50%;flex-shrink:0;background:#e9eee5;color:#647968;font-weight:750}.orderSteps .done:before{content:'✓';background:#dceec8;color:#244d33}.orderSteps .working:before{content:'…';background:#e2efcd;color:#244d33}.orderSteps .working{font-weight:700}.orderSteps .waiting{color:#647968}

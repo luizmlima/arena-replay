@@ -47,6 +47,10 @@ def test_real_export_and_protected_download(tmp_path, monkeypatch):
         for f in files:
             response=client.get(f['url']);assert response.status_code==200
             assert response.headers['content-type']=='video/mp4'
+            assert f['size_bytes']==len(response.content)==int(response.headers['content-length'])
+            partial=client.get(f['url'],headers={'Range':'bytes=0-15'})
+            assert partial.status_code==206 and partial.content==response.content[:16]
+            assert partial.headers['content-range']==f"bytes 0-15/{f['size_bytes']}"
             dest=tmp_path/f['name'];dest.write_bytes(response.content)
             assert abs(probe_video(dest).duration-(4 if f['name']=='melhores-momentos.mp4' else 2))<.15
             assert client.get(f['url']+'x').status_code==404

@@ -9,3 +9,5 @@ test('only an uninterrupted complete hour reaches 3600 seconds',()=>{const start
 import {isFullHour,conflictingRange} from './timeline.mjs';
 test('full hour must be a single aligned block, not just 60 minutes',()=>{const start=Date.parse('2026-11-29T18:00:00-03:00');assert.equal(isFullHour({start,end:start+3600000}),true);assert.equal(isFullHour({start:start+1000,end:start+3601000}),false);assert.equal(isFullHour({start,end:start+3599000}),false);});
 test('overlap finds the conflicting clip and permits touching boundaries',()=>{const clip={start:10000,end:20000};assert.equal(conflictingRange([clip],{start:0,end:10000}),undefined);assert.equal(conflictingRange([clip],{start:15000,end:30000}),clip);assert.equal(conflictingRange([clip],clip),clip);});
+
+test('add button follows the overlap predicate and adjacent clips remain available',()=>{const cart=[{start:1000,end:3000}];for(const r of [{start:1000,end:3000},{start:0,end:2000},{start:2000,end:4000},{start:1500,end:2500}])assert.ok(conflictingRange(cart,r));assert.equal(conflictingRange(cart,{start:3000,end:4000}),undefined);assert.equal(conflictingRange([],{start:1000,end:3000}),undefined);});
