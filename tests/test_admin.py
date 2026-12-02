@@ -102,3 +102,40 @@ def test_maintenance_marker(tmp_path):
     assert snapshot(tmp_path,store,30)['last_maintenance']=='2026-11-30'
     marker.write_text('bad')
     assert snapshot(tmp_path,store,30)['last_maintenance'] is None
+
+
+def test_admin_expired_exports_keep_simulated_payment_and_filter_consistent(tmp_path):
+    store = OrderStore(tmp_path/'database'/'orders.sqlite3')
+    now = datetime.now(UTC)
+    _, old = make_order(store, 'ready')
+    _, fresh = make_order(store, 'ready')
+    _, explicit = make_order(store, 'expired')
+    _, legacy = make_order(store, 'expired')
+    with store.connection() as db:
+        for order, time in [(old, now-timedelta(hours=2)), (fresh, now-timedelta(minutes=30)), (explicit, now-timedelta(days=1))]:
+            db.execute('UPDATE orders SET ready_at=? WHERE id=?', (time.isoformat(), order['id']))
+    data = snapshot(tmp_path, store, 30, now)
+    assert data['counts']['ready'] == 1
+    assert data['counts']['expired'] == 3
+    assert data['simulated_paid_cents'] == 1500
+    assert {o['id']: o['status'] for o in data['orders']}[old['id']] == 'expired'
+    client = admin(tmp_path)
+    assert login(client).status_code == 200
+    expired = client.get('/api/admin/orders?status=expired').json()
+    assert expired['total'] == 3 and expired['simulated_paid_cents'] == 1000
+    assert {o['id'] for o in expired['orders']} == {old['id'], explicit['id'], legacy['id']}
+    ready = client.get('/api/admin/orders?status=ready').json()
+    assert ready['total'] == 1 and ready['simulated_paid_cents'] == 500
+    assert ready['orders'][0]['id'] == fresh['id']
+    assert client.get('/api/admin/orders/'+old['id']).json()['status'] == 'expired'
+    with store.connection() as db:
+        assert db.execute('SELECT status FROM orders WHERE id=?', (old['id'],)).fetchone()[0] == 'ready'
+
+
+def test_admin_new_navigation_is_local_and_authenticated(tmp_path):
+    client = admin(tmp_path)
+    html = client.get('/admin').text
+    for name in ('operation', 'ordersView', 'settingsView', 'cameraSummary', 'queued', 'processing', 'diskPercent'):
+        assert f'id="{name}"' in html
+    assert client.get('/api/admin/orders?status=expired').status_code == 401
+    assert client.put('/api/admin/settings', headers=AUTH, json={'start':'18:00','end':'00:00','maintenance':'04:00'}).status_code == 401

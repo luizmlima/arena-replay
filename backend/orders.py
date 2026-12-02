@@ -81,10 +81,10 @@ class OrderStore:
         return json.dumps(selection, sort_keys=True, separators=(',', ':'))
 
     @staticmethod
-    def public(row: sqlite3.Row) -> dict:
+    def public(row: sqlite3.Row, *, now: datetime | None = None) -> dict:
         deadline = download_deadline(row['ready_at'])
         status = row['status']
-        if status == 'ready' and deadline is not None and datetime.now(UTC) >= deadline:
+        if status == 'ready' and deadline is not None and (now or datetime.now(UTC)) >= deadline:
             status = 'expired'
         return {
             'id': row['id'], **json.loads(row['selection']),

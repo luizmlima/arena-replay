@@ -13,7 +13,7 @@ from typing import Callable
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 
-from backend.orders import OrderStore
+from backend.orders import OrderStore, download_deadline
 from recorder.continuous import ARENA_ZONE, COURTS, RecordingWindow, parse_wall_time
 from recorder.settings import load_settings
 from recorder.health import read_health
@@ -53,6 +53,19 @@ def last_segment(root: Path, court: str) -> datetime | None:
     return latest
 
 
+def register_order_status(db, now: datetime) -> None:
+    """Derive expiry without rewriting payment history or running cleanup."""
+    def effective(status, ready_at):
+        deadline = download_deadline(ready_at) if status == 'ready' else None
+        return 'expired' if deadline is not None and now >= deadline else status
+    db.create_function('effective_status', 2, effective, deterministic=True)
+
+
+# An expired export still represents a simulated payment. Legacy expired orders
+# without a publication timestamp cannot be assumed to have been paid.
+PAID_CENTS_SQL = "CASE WHEN status IN ('paid','processing','ready','failed') OR (status='expired' AND ready_at IS NOT NULL) THEN price_cents ELSE 0 END"
+
+
 def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None = None) -> dict:
     now = now or datetime.now(UTC)
     local = now.astimezone(ARENA_ZONE)
@@ -61,11 +74,12 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
     with store.connection() as db:
         db.execute('BEGIN')
         counts = {status: 0 for status in STATUSES}
-        amounts = {status: 0 for status in STATUSES}
-        for row in db.execute('SELECT status, COUNT(*) AS n, SUM(price_cents) AS cents FROM orders GROUP BY status'):
-            counts[row['status']] = row['n']
-            amounts[row['status']] = row['cents']
-        rows = db.execute('SELECT id, selection, duration_seconds, price_cents, status, created_at '
+        register_order_status(db, now)
+        paid_cents = 0
+        for row in db.execute(f'SELECT effective_status(status, ready_at) AS effective, COUNT(*) AS n, SUM({PAID_CENTS_SQL}) AS cents FROM orders GROUP BY effective'):
+            counts[row['effective']] = row['n']
+            paid_cents += row['cents']
+        rows = db.execute('SELECT id, selection, duration_seconds, price_cents, effective_status(status, ready_at) AS status, created_at '
                           'FROM orders ORDER BY created_at DESC, id DESC LIMIT ?', (limit,)).fetchall()
         orders = []
         for row in rows:
@@ -89,7 +103,7 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
         except (OSError, ValueError):
             pass
     return {'as_of': local.isoformat(), 'orders': orders, 'counts': counts,
-            'simulated_paid_cents': sum(amounts[s] for s in ('paid', 'processing', 'ready', 'failed')),
+            'simulated_paid_cents': paid_cents,
             'disk': {'total_bytes': disk.total, 'used_bytes': disk.used, 'free_bytes': disk.free},
             'cameras': cameras, 'last_maintenance': last_maintenance, 'backup': backup_status(storage),
             'defaults': settings.payload() | {'within_recording_window': RecordingWindow(parse_wall_time(settings.start), parse_wall_time(settings.end)).includes(now)}}

@@ -13,7 +13,7 @@ from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
-from backend.admin import ASSETS, SECURITY, STATUSES, snapshot
+from backend.admin import ASSETS, SECURITY, STATUSES, snapshot, register_order_status, PAID_CENTS_SQL
 from backend.admin_auth import load_credentials, verify
 from backend.orders import OrderStore
 from recorder.continuous import ARENA_ZONE
@@ -135,14 +135,16 @@ def create_admin_app(storage=Path('storage'), *, testing=False):
             filters.append('created_at >= ?');args.append(datetime.combine(start,datetime.min.time(),ARENA_ZONE).astimezone(UTC).isoformat())
         if end:
             filters.append('created_at < ?');args.append(datetime.combine(end+timedelta(days=1),datetime.min.time(),ARENA_ZONE).astimezone(UTC).isoformat())
-        if status: filters.append('status = ?');args.append(status)
+        if status: filters.append('effective_status(status, ready_at) = ?');args.append(status)
         if court: filters.append("json_extract(selection, '$.court') = ?");args.append(court)
         where=' WHERE '+' AND '.join(filters) if filters else ''
+        now = datetime.now(UTC)
         with get_store().connection() as db:
             db.execute('BEGIN')
-            summary=db.execute("SELECT COUNT(*) n, COALESCE(SUM(CASE WHEN status IN ('paid','processing','ready','failed') THEN price_cents ELSE 0 END),0) paid FROM orders"+where,args).fetchone()
+            register_order_status(db, now)
+            summary=db.execute(f"SELECT COUNT(*) n, COALESCE(SUM({PAID_CENTS_SQL}),0) paid FROM orders"+where,args).fetchone()
             rows=db.execute('SELECT * FROM orders'+where+' ORDER BY created_at DESC,id DESC LIMIT 20 OFFSET ?',args+[(page-1)*20]).fetchall()
-        data=[{k:v for k,v in OrderStore.public(row).items() if k!='ranges'} for row in rows]
+        data=[{k:v for k,v in OrderStore.public(row, now=now).items() if k!='ranges'} for row in rows]
         return response({'orders':data,'total':summary['n'],'simulated_paid_cents':summary['paid'],'page':page,'page_size':20})
     @app.get('/api/admin/orders/{identifier}')
     def detail(request: Request,identifier: UUID):
