@@ -1,0 +1,10 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {canPrepareShare,canShareFile,sharePayload,shareFile} from './share.mjs';
+import {MAX_BUFFER_BYTES} from './download.mjs';
+const file=new File([new Uint8Array(4)],'jogada-01.mp4',{type:'video/mp4'});
+const nav={share:async()=>{},canShare:()=>true};
+test('sharing is bounded and requires secure supported browser',()=>{assert.equal(canPrepareShare(MAX_BUFFER_BYTES,nav,true),true);assert.equal(canPrepareShare(MAX_BUFFER_BYTES+1,nav,true),false);assert.equal(canPrepareShare(4,nav,false),false);assert.equal(canPrepareShare(4,undefined,true),false);});
+test('shares exclusively the video file, never private links or tokens',async()=>{assert.deepEqual(sharePayload(file),{files:[file]});let payload;await shareFile(file,{...nav,share:async p=>{payload=p;}});assert.deepEqual(payload,{files:[file]});});
+test('unsupported file or canShare exception is safely rejected',async()=>{assert.equal(canShareFile(file,{...nav,canShare:()=>{throw Error('unsupported');}}),false);await assert.rejects(shareFile(file,{...nav,canShare:()=>false}),/Salve o arquivo/);});
+test('native share cancellation is not reported as success',async()=>{await assert.rejects(shareFile(file,{...nav,share:async()=>{throw new DOMException('cancel','AbortError');}}),{name:'AbortError'});});

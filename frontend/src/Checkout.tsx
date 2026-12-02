@@ -1,24 +1,27 @@
 import {useEffect,useRef,useState} from 'react';
 import DownloadFiles,{type DownloadFile} from './DownloadFiles';
-import {readSaved,saveEntry,requestOrder,paymentConfig,simulatePayment,requestFiles,reserveEntry} from './checkout.mjs';
+import {readSaved,saveEntry,requestOrder,paymentConfig,simulatePayment,requestFiles,reserveEntry,STORAGE_KEY} from './checkout.mjs';
+
+import {historyDetails,rememberStatus} from './library.mjs';
 
 type Mode='replay'|'full_hour';
 type Delivery='combined'|'individual'|'both';
 type Body={mode:Mode;delivery:Delivery;ranges:{start:string;end:string}[]};
-type Entry={token:string;court:string;body:Body;id:string|null};
+type Entry={token:string;court:string;body:Body;id:string|null;lastStatus?:string};
 type Order={id:string;court:string;mode:Mode;delivery:Delivery;price_cents:number;duration_seconds:number;status:string};
-type Props={court:string;mode:Mode;ranges:Body['ranges'];quote:{price_cents:number;duration_seconds:number}|null;onMobileAction:(state:{visible:boolean;enabled:boolean;busy:boolean})=>void};
+type Props={court:string;mode:Mode;ranges:Body['ranges'];quote:{price_cents:number;duration_seconds:number}|null;libraryRequest:number;onMobileAction:(state:{visible:boolean;enabled:boolean;busy:boolean})=>void};
 const money=(cents:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(cents/100);
 const labels:Record<Delivery,string>={combined:'Vídeo compilado',individual:'Vídeos individuais',both:'Receber ambos'};
 const descriptions:Record<Delivery,string>={combined:'Todas as jogadas em um único arquivo.',individual:'Um arquivo para cada jogada.',both:'Vídeo compilado e arquivos separados.'};
 const statuses:Record<string,string>={pending_payment:'Aguardando pagamento',paid:'Pagamento confirmado',processing:'Processando vídeos',ready:'Disponível para download',failed:'Falha no processamento',expired:'Pedido expirado'};
-export default function Checkout({court,mode,ranges,quote,onMobileAction}:Props){
+export default function Checkout({court,mode,ranges,quote,libraryRequest,onMobileAction}:Props){
  const [entries,setEntries]=useState<Entry[]>([]),[active,setActive]=useState<Entry|null>(null),[order,setOrder]=useState<Order|null>(null),[delivery,setDelivery]=useState<Delivery>('combined'),[busy,setBusy]=useState(false),[error,setError]=useState(''),[storageOk,setStorageOk]=useState(false),[showHistory,setShowHistory]=useState(false);
  const [testEnabled,setTestEnabled]=useState(false);
  const [loadingLinks,setLoadingLinks]=useState(false),[transferring,setTransferring]=useState(false);
  const downloading=loadingLinks||transferring;
  const [files,setFiles]=useState<DownloadFile[]>([]);
- const inFlight=useRef(false),creating=useRef(false);
+ const inFlight=useRef(false),creating=useRef(false),filesInFlight=useRef(false);
+ const historyRef=useRef<HTMLElement>(null);
  const formRef=useRef<HTMLFormElement>(null);
  const [formVisible,setFormVisible]=useState(false);
  const canSubmit=!!quote&&ranges.length>0&&!busy&&storageOk&&!active;
@@ -39,6 +42,10 @@ export default function Checkout({court,mode,ranges,quote,onMobileAction}:Props)
  },[selectionKey,busy,downloading,active,ranges.length]);
  useEffect(()=>{void paymentConfig().then(setTestEnabled).catch(()=>setTestEnabled(false));},[]);
  useEffect(()=>{setFiles([]);},[active?.id]);
+ useEffect(()=>{if(libraryRequest){setShowHistory(true);historyRef.current?.scrollIntoView({block:'start'});}},[libraryRequest]);
+ // Keep only the last server-confirmed status. The actual order is always rechecked on open.
+ useEffect(()=>{if(!active?.id||order?.id!==active.id)return;const token=active.token;const write=()=>{const saved=readSaved(localStorage);const next=rememberStatus(saved,token,order);if(next!==saved){localStorage.setItem(STORAGE_KEY,JSON.stringify(next));setEntries(next);}};void Promise.resolve().then(()=>typeof navigator.locks?.request==='function'?navigator.locks.request('arena-replay-order-reserve',write):write()).catch(()=>{});},[active?.id,active?.token,order?.id,order?.status]);
+ useEffect(()=>{if(active?.id&&order?.id===active.id&&order.status==='ready')void getFiles(active);},[active?.id,order?.id,order?.status]);
  useEffect(()=>{
    if(!active?.id||!order||!['paid','processing'].includes(order.status))return;
    let stopped=false,polling=false;
@@ -53,15 +60,15 @@ export default function Checkout({court,mode,ranges,quote,onMobileAction}:Props)
    finally{inFlight.current=false;setBusy(false);}
  }
  async function getFiles(entry:Entry){
-   if(downloading)return;setLoadingLinks(true);setError('');
+   if(downloading||filesInFlight.current)return;filesInFlight.current=true;setLoadingLinks(true);setError('');
    try{setFiles(await requestFiles(entry));}
    catch(e){setError(e instanceof Error?e.message:'Não foi possível liberar os links.');}
-   finally{setLoadingLinks(false);}
+   finally{filesInFlight.current=false;setLoadingLinks(false);}
  }
  async function persist(entry:Entry){const write=()=>saveEntry(localStorage,readSaved(localStorage),entry);const next:Entry[]=typeof navigator.locks?.request==='function'?await navigator.locks.request('arena-replay-order-reserve',write):write();setEntries(next);}
  async function load(entry:Entry){
    if(inFlight.current||downloading)return;inFlight.current=true;setBusy(true);setError('');setActive(entry);setOrder(null);setFiles([]);
-   try {const result:Order=await requestOrder(entry);const updated={...entry,id:result.id};setOrder(result);setActive(updated);await persist(updated);}
+   try {const result:Order=await requestOrder(entry);const updated={...entry,id:result.id,lastStatus:result.status};setOrder(result);setActive(updated);await persist(updated);}
    catch(e){setError(e instanceof Error?e.message:'Não foi possível concluir.');}
    finally{inFlight.current=false;setBusy(false);}
  }
@@ -79,13 +86,16 @@ export default function Checkout({court,mode,ranges,quote,onMobileAction}:Props)
  }
  function newPurchase(){if(inFlight.current||downloading)return;setActive(null);setFiles([]);setOrder(null);setError('');setShowHistory(false);}
  return <div id="checkout" className="checkout" aria-busy={busy}>
-   {entries.length>0&&<><button type="button" className="quiet historyToggle" aria-expanded={showHistory} onClick={()=>setShowHistory(v=>!v)}>Meus pedidos neste aparelho ({entries.length})</button>{showHistory&&<div className="orderHistory">{entries.map(e=><button type="button" key={e.token} disabled={busy||downloading} onClick={()=>{setShowHistory(false);if(e.id)void load(e);else{setActive(e);setOrder(null);setError('');}}}><span>{e.court.replace('court','Quadra ')} · {e.body.mode==='full_hour'?'Hora completa':'Replay'}</span><small>{e.id?`Pedido ${e.id.slice(0,8)}`:'Envio pendente'}</small></button>)}</div>}</>}
+   <section id="meus-videos" ref={historyRef} className="videoLibrary" aria-label="Meus vídeos">
+     <button type="button" className="libraryToggle" aria-expanded={showHistory} aria-controls="saved-videos" onClick={()=>setShowHistory(v=>!v)}><span>Meus vídeos <small>({entries.length})</small></span><span aria-hidden="true">{showHistory?'−':'+'}</span></button>
+     {showHistory&&<div id="saved-videos" className="orderHistory"><small>Compras e pedidos deste navegador. Abra um pedido para consultar sua disponibilidade atual.</small>{entries.length===0?<p className="empty">Nenhum pedido salvo neste aparelho.</p>:entries.map(e=>{const info=historyDetails(e);return <button type="button" key={e.token} disabled={busy||downloading} onClick={()=>{setShowHistory(false);historyRef.current?.scrollIntoView({block:'start'});if(e.id)void load(e);else{setActive(e);setOrder(null);setFiles([]);setError('');}}}><span className="libraryItemTitle"><strong>{e.court.replace('court','Quadra ')} · {e.body.mode==='full_hour'?'Hora completa':'Replay'}</strong><span aria-hidden="true">›</span></span><small>{info.date} · {info.duration}</small><small>{e.id?'Último status: ':''}{info.status}</small></button>;})}</div>}
+   </section>
    {active?<section className="orderSummary" aria-label="Pedido">
      <p className="eyebrow">SEU PEDIDO</p><h3>{order?statuses[order.status]??order.status:busy?'Consultando pedido…':active.id?'Pedido salvo · consulta indisponível':'Pedido pendente de envio'}</h3>
      {order?<><p className="orderNumber">Pedido {order.id.slice(0,8)}</p><dl><dt>Quadra</dt><dd>{order.court.replace('court','')}</dd><dt>Entrega</dt><dd>{labels[order.delivery]}</dd><dt>Total confirmado</dt><dd>{money(order.price_cents)}</dd></dl>{order.status==='pending_payment'&&<><button className="primary" disabled={busy||!testEnabled} onClick={()=>void pay(active)}>{busy?'Confirmando…':testEnabled?'Simular pagamento':'Pagamento em breve'}</button><small>Ambiente de teste. Nenhuma cobrança real.</small></>}
-     {['paid','processing','ready'].includes(order.status)&&<ol className="orderSteps" aria-label="Etapas do pedido"><li className="done">Pagamento confirmado</li><li className={order.status==='ready'?'done':order.status==='processing'?'working':'waiting'}>{order.status==='paid'?'Aguardando processamento':order.status==='ready'?'Vídeos preparados':'Preparando seus vídeos…'}</li><li className={order.status==='ready'?'done':'waiting'}>Disponível para download</li></ol>}{['paid','processing'].includes(order.status)&&<small role="status">Você pode sair e voltar pelo menu Meus pedidos.</small>}
-     {order.status==='ready'&&<><button className="primary" disabled={downloading||busy} onClick={()=>void getFiles(active)}>{loadingLinks?'Carregando…':files.length?'Renovar links de download':'Liberar downloads'}</button>{files.length>0&&<DownloadFiles key={order.id} files={files} onBusy={setTransferring}/>}</>}
-     {order.status==='expired'&&<p role="status">Este pedido expirou. Volte à seleção para escolher outros trechos.</p>}{order.status==='expired'&&quote&&active.court===court&&JSON.stringify(active.body.ranges)===JSON.stringify(ranges)&&active.body.mode===mode&&active.body.delivery===(mode==='full_hour'?'combined':delivery)&&<button type="button" className="primary" disabled={busy||downloading} onClick={()=>{if(window.confirm('Criar um novo pedido para esta seleção expirada?'))void create(active.token);}}>Criar novo pedido</button>}{order.status==='failed'&&<p className="error" role="alert">Não foi possível preparar os vídeos. Nenhuma cobrança real foi feita. Consulte os logs do servidor.</p>}</>:<><small>A seleção original foi guardada neste aparelho. Você pode tentar novamente sem duplicar o pedido.</small><button className="primary" disabled={busy} onClick={()=>void load(active)}>{busy?'Consultando…':active.id?'Consultar novamente':'Tentar envio'}</button></>}
+     {['paid','processing','ready'].includes(order.status)&&<ol className="orderSteps" aria-label="Etapas do pedido"><li className="done">Pagamento confirmado</li><li className={order.status==='ready'?'done':order.status==='processing'?'working':'waiting'}>{order.status==='paid'?'Aguardando processamento':order.status==='ready'?'Vídeos preparados':'Preparando seus vídeos…'}</li><li className={order.status==='ready'?'done':'waiting'}>Disponível para download</li></ol>}{['paid','processing'].includes(order.status)&&<small role="status">Você pode sair e voltar pelo menu Meus vídeos.</small>}
+     {order.status==='ready'&&<><button className="primary" disabled={downloading||busy} onClick={()=>void getFiles(active)}>{loadingLinks?'Consultando arquivos…':files.length?'Renovar links de download':'Consultar arquivos'}</button>{files.length>0&&<DownloadFiles key={order.id} files={files} onBusy={setTransferring}/>}</>}
+     {order.status==='expired'&&<p role="status">Este pedido expirou. Volte à seleção para escolher outros trechos.</p>}{order.status==='expired'&&quote&&active.court===court&&JSON.stringify(active.body.ranges)===JSON.stringify(ranges)&&active.body.mode===mode&&active.body.delivery===(mode==='full_hour'?'combined':delivery)&&<button type="button" className="primary" disabled={busy||downloading} onClick={()=>{if(window.confirm('Criar um novo pedido para esta seleção expirada?'))void create(active.token);}}>Criar novo pedido</button>}{order.status==='failed'&&<p className="error" role="alert">Não foi possível preparar os vídeos. Consulte novamente mais tarde ou procure a administração da arena.</p>}</>:<><small>A seleção original foi guardada neste aparelho. Você pode tentar novamente sem duplicar o pedido.</small><button className="primary" disabled={busy} onClick={()=>void load(active)}>{busy?'Consultando…':active.id?'Consultar novamente':'Tentar envio'}</button></>}
      {order&&<button className="secondary" disabled={busy||downloading} onClick={()=>void load(active)}>Atualizar status</button>}
      <button className="quiet" disabled={busy||downloading} onClick={newPurchase}>Voltar à seleção / nova compra</button>
    </section>:<form id="arena-checkout-form" ref={formRef} className={formVisible?'checkoutForm mobileActionVisible':'checkoutForm'} onSubmit={e=>{e.preventDefault();void create();}}>

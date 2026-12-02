@@ -1,0 +1,9 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {historyDetails,rememberStatus,ticketExpiry,ticketExpired,expiryTime} from './library.mjs';
+const entry={token:'private-token',id:'order-id',court:'court02',body:{mode:'replay',ranges:[{start:'2026-12-03T01:00:00Z',end:'2026-12-03T01:00:30Z'},{start:'2026-12-03T01:30:00Z',end:'2026-12-03T01:31:00Z'}]}};
+test('old local entries show recording date in arena timezone and duration',()=>{assert.deepEqual(historyDetails(entry),{date:'02/12/2026',duration:'1 min 30 s',status:'Consultar disponibilidade',count:2});});
+test('pending entries are not marked as purchases',()=>{assert.equal(historyDetails({...entry,id:null,lastStatus:'ready'}).status,'Envio pendente');});
+test('remember status only for authorized matching existing record',()=>{const entries=[entry];assert.equal(rememberStatus(entries,'other',{id:entry.id,status:'ready'}),entries);assert.equal(rememberStatus(entries,entry.token,{id:'other',status:'ready'}),entries);const next=rememberStatus(entries,entry.token,{id:entry.id,status:'ready',url:'secret'});assert.equal(historyDetails(next[0]).status,'Vídeos preparados');assert.equal(next[0].url,undefined);assert.equal(next[0].token,entry.token);assert.equal(rememberStatus(next,entry.token,{id:entry.id,status:'ready'}),next);});
+test('expiry refers to temporary ticket and respects exact boundary',()=>{const url='/api/downloads/id/clip.mp4?expires=1796230800&signature=secret';assert.equal(ticketExpiry(url),1796230800000);assert.equal(ticketExpired(url,1796230799999),false);assert.equal(ticketExpired(url,1796230800000),true);assert.match(expiryTime(1796230800000),/^\d\d:\d\d$/);});
+test('missing and malformed expiration remain unknown',()=>{for(const value of ['','-1','1.1','abc','999999999999999999999'])assert.equal(ticketExpiry('/api/downloads/x?expires='+value),null);assert.equal(ticketExpiry('/api/downloads/x'),null);});
