@@ -98,3 +98,53 @@ def test_session_crosses_cutoff(storage):
     old,_=session(storage,7,duration=60)
     assert run(storage,now=NOW)==[]
     assert old.exists()
+
+
+def test_abandoned_work_only_safe_stale_private_video_directories(storage):
+    from recorder.storage_manager import TEMP_GRACE
+    old = NOW - TEMP_GRACE - timedelta(minutes=1)
+    roots = [storage/'exports'/'orders', storage/'previews'/'api']
+    for root in roots:
+        root.mkdir(parents=True)
+    stale = [roots[0]/'job-1234abcd', roots[1]/'api-preview-abcd1234', roots[1]/'preview-abcd1234']
+    recent = roots[0]/'job-abcd1234'
+    unknown = roots[0]/'job-important'
+    unsafe = roots[0]/'job-00000000'
+    mixed = roots[0]/'job-11111111'
+    fresh_child = roots[0]/'job-22222222'
+    outside = storage/'keep.mp4'; outside.write_bytes(b'keep')
+    for path in [*stale, recent, unknown, unsafe, mixed, fresh_child]:
+        path.mkdir()
+        (path/'partial.mp4').write_bytes(b'partial')
+    (unsafe/'link.mp4').symlink_to(outside)
+    (mixed/'keep.db').write_bytes(b'keep')
+    nested=stale[0]/'output'/'catalog-1234abcd'
+    nested.mkdir(parents=True)
+    (nested/'piece00000.mp4').write_bytes(b'partial')
+    for path in [*stale, unknown, unsafe, mixed]:
+        for entry in [*path.rglob('*'), path]:
+            if not entry.is_symlink():
+                os.utime(entry, (old.timestamp(), old.timestamp()))
+    os.utime(fresh_child, (old.timestamp(), old.timestamp()))
+    os.utime(fresh_child/'partial.mp4', (NOW.timestamp(), NOW.timestamp()))
+    for entry in [*recent.iterdir(), recent]:
+        os.utime(entry, (NOW.timestamp(), NOW.timestamp()))
+    assert set(i.path for i in run(storage,now=NOW)) == set(stale)
+    assert all(p.exists() for p in stale)
+    with storage_lock(storage):
+        with pytest.raises(RuntimeError,match='Storage busy'):
+            run(storage,now=NOW,apply=True)
+    run(storage,now=NOW,apply=True)
+    assert all(not p.exists() for p in stale)
+    assert all(p.exists() for p in (recent,unknown,unsafe,mixed,fresh_child,outside))
+    assert outside.read_bytes() == b'keep'
+
+
+def test_staging_symlink_aborts_without_touching_source(storage):
+    from recorder.storage_manager import DELETION_STAGE
+    old,_ = session(storage,8)
+    external=storage/'outside'; external.mkdir()
+    (old.parent/DELETION_STAGE).symlink_to(external, target_is_directory=True)
+    with pytest.raises(ValueError,match='Unsafe recording deletion stage'):
+        run(storage,now=NOW,apply=True)
+    assert old.exists() and not list(external.iterdir())

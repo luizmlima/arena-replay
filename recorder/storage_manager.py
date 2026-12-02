@@ -5,9 +5,11 @@ import csv
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import sqlite3
+import stat
 from dataclasses import dataclass
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
@@ -20,6 +22,89 @@ from backend.fulfillment import filenames
 from backend.orders import download_deadline
 
 LOG = logging.getLogger(__name__)
+SESSION_NAME = re.compile(r'\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{8}')
+DELETION_STAGE = '.deleting'
+TEMP_GRACE = timedelta(hours=1)
+
+
+def sync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def staged_recordings(day: Path) -> list[Candidate]:
+    """Resume only directories moved into our private deletion namespace."""
+    stage = day / DELETION_STAGE
+    if not stage.exists() and not stage.is_symlink():
+        return []
+    if stage.is_symlink() or not stage.is_dir() or stage.is_mount():
+        raise ValueError(f'Unsafe recording deletion stage: {stage}')
+    result = []
+    for path in sorted(stage.iterdir()):
+        if not SESSION_NAME.fullmatch(path.name) or path.is_symlink() or not path.is_dir() or path.is_mount():
+            LOG.warning('Skipping unknown deletion stage entry: %s', path)
+            continue
+        children = list(path.iterdir())
+        if any(p.is_symlink() or not p.is_file() or p.is_mount() or
+               (p.name not in ('segments.csv', 'DEMO_ONLY.txt') and not re.fullmatch(r'[0-9]+\.ts', p.name))
+               for p in children):
+            LOG.warning('Skipping unsafe staged recording: %s', path)
+            continue
+        result.append(Candidate(path, 'recording_staged', sum(p.stat().st_size for p in children)))
+    return result
+
+
+def stage_recording(path: Path) -> Path:
+    stage = path.parent / DELETION_STAGE
+    stage.mkdir(exist_ok=True)
+    if stage.is_symlink() or not stage.is_dir() or stage.is_mount() or path.is_mount():
+        raise ValueError(f'Unsafe recording deletion stage: {stage}')
+    target = stage / path.name
+    if target.exists() or target.is_symlink():
+        raise ValueError(f'Recording deletion target already exists: {target}')
+    # Same day directory, same filesystem. Catalog only scans day/session/manifest.
+    # Persist the move before deleting any segment.
+    path.rename(target)
+    sync_directory(stage)
+    sync_directory(stage.parent)
+    return target
+
+
+def abandoned_work(storage: Path, now: datetime) -> list[Candidate]:
+    """Only stale, private video staging trees. Caller holds exclusive storage lock."""
+    cutoff = (now - TEMP_GRACE).timestamp()
+    result = []
+    for root, pattern in ((storage / 'exports' / 'orders', r'job-[a-z0-9_]{8}'),
+                          (storage / 'previews' / 'api', r'(?:api-preview|preview)-[a-z0-9_]{8}')):
+        if not root.is_dir():
+            continue
+        for path in sorted(root.iterdir()):
+            if not re.fullmatch(pattern, path.name) or path.is_symlink() or not path.is_dir():
+                continue
+            try:
+                size = 0
+                dev = path.lstat().st_dev
+                pending = [path]
+                while pending:
+                    entry = pending.pop()
+                    info = entry.lstat()
+                    if info.st_dev != dev or entry.is_mount() or info.st_mtime > cutoff:
+                        raise ValueError('Active or unsafe staging entry')
+                    if stat.S_ISDIR(info.st_mode):
+                        if entry != path and entry.name != 'output' and not re.fullmatch(r'(?:catalog|fast-export|replay|preview)-[a-z0-9_]{8}', entry.name):
+                            raise ValueError('Unknown staging directory')
+                        pending.extend(entry.iterdir())
+                    elif stat.S_ISREG(info.st_mode) and (entry.name == 'concat.txt' or entry.suffix == '.mp4'):
+                        size += info.st_size
+                    else:
+                        raise ValueError('Unknown staging entry')
+                result.append(Candidate(path, 'abandoned_work', size))
+            except (OSError, ValueError):
+                continue
+    return result
 
 @dataclass(frozen=True)
 class Candidate:
@@ -65,11 +150,11 @@ def protected(storage: Path, now: datetime) -> dict[str, list[tuple[datetime, da
 
 
 def session_info(session: Path) -> tuple[datetime, datetime, int]:
-    if session.is_symlink() or not re.fullmatch(r'\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{8}', session.name):
+    if session.is_symlink() or session.is_mount() or not SESSION_NAME.fullmatch(session.name):
         raise ValueError('Unknown session')
     start = datetime.strptime(session.name.rsplit('-', 1)[0], '%Y%m%dT%H%M%S.%fZ').replace(tzinfo=UTC)
     children = list(session.iterdir())
-    if any(p.is_symlink() or not p.is_file() for p in children):
+    if any(p.is_symlink() or not p.is_file() or p.is_mount() for p in children):
         raise ValueError('Unexpected session entry')
     manifest = session / 'segments.csv'
     end = 0.0
@@ -108,8 +193,9 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
         for day in sorted(court_dir.glob('*')):
             if day.is_symlink() or not day.is_dir():
                 continue
+            result.extend(staged_recordings(day))
             for session in sorted(day.iterdir()):
-                if session.is_symlink() or not session.is_dir():
+                if session.name == DELETION_STAGE or session.is_symlink() or not session.is_dir():
                     continue
                 try:
                     start,end,size = session_info(session)
@@ -122,6 +208,7 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
                 if end <= cutoff and not any(start < b and a < end for a,b in holds[court]):
                     result.append(Candidate(session,'recording',size))
     result.extend(expired_exports(storage, now))
+    result.extend(abandoned_work(storage, now))
     # Only generated API previews, never arbitrary temp files.
     for path in sorted((storage / 'previews' / 'api').glob('*.mp4')):
         if path.is_symlink() or not path.is_file():
@@ -188,7 +275,17 @@ def apply_plan(storage: Path, now: datetime, days: int, apply: bool) -> list[Can
     for item in items:
         LOG.info('%s %s %s (%d bytes)', 'DELETE' if apply else 'WOULD DELETE', item.kind, item.path, item.size)
         if apply:
-            if item.kind in ('recording', 'export'):
+            if item.kind == 'recording':
+                staged = stage_recording(item.path)
+                shutil.rmtree(staged)
+                sync_directory(staged.parent)
+            elif item.kind == 'recording_staged':
+                # The previous process may have died between rename and fsync.
+                sync_directory(item.path.parent)
+                sync_directory(item.path.parent.parent)
+                shutil.rmtree(item.path)
+                sync_directory(item.path.parent)
+            elif item.kind in ('export', 'abandoned_work'):
                 shutil.rmtree(item.path)
             else:
                 item.path.unlink()
