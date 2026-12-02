@@ -7,6 +7,7 @@ from math import isfinite
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
+from .encoding import h264_command, with_encoder
 from .exceptions import InvalidSelectionError, VideoProcessingError
 from .models import ClipRange, VideoInfo
 
@@ -56,15 +57,15 @@ def _validate_ranges(clips: Iterable[ClipRange], duration: float) -> list[ClipRa
     return ordered
 
 
-def _encode_clip(source: Path, clip: ClipRange, destination: Path) -> None:
-    _run(
+def _encode_clip(source: Path, clip: ClipRange, destination: Path, encoder: str = "cpu") -> None:
+    _run(*h264_command((
         "ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-y",
         "-ss", str(clip.start), "-i", str(source), "-t", str(clip.duration),
         "-map", "0:v:0", "-an", "-sn", "-dn",
         "-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2",
         "-c:v", "libx264", "-preset", "fast", "-crf", "20", "-pix_fmt", "yuv420p",
         "-movflags", "+faststart", str(destination),
-    )
+    ), encoder))
 
 
 def export_highlights(
@@ -84,12 +85,19 @@ def export_highlights(
         raise InvalidSelectionError("Destination must be an MP4 file.")
     ordered = _validate_ranges(clips, probe_video(source).duration)
     destination.parent.mkdir(parents=True, exist_ok=True)
+    return with_encoder(
+        lambda encoder: _export_highlights_encoded(source, ordered, destination, encoder),
+        (VideoProcessingError,),
+    )
+
+
+def _export_highlights_encoded(source: Path, ordered: list[ClipRange], destination: Path, encoder: str) -> Path:
     with TemporaryDirectory(prefix="replay-", dir=destination.parent) as directory:
         work = Path(directory)
         names = []
         for index, clip in enumerate(ordered):
             name = f"clip_{index:04d}.mp4"
-            _encode_clip(source, clip, work / name)
+            _encode_clip(source, clip, work / name, encoder)
             names.append(name)
         if len(names) == 1:
             final = work / names[0]
@@ -126,14 +134,21 @@ def generate_preview(source: str | Path, destination: str | Path) -> Path:
         "fontsize=h/14:box=1:boxcolor=black@0.35:boxborderw=5:"
         "x=(w-tw)/2:y=(h-th)/2"
     )
+    return with_encoder(
+        lambda encoder: _generate_preview_encoded(source, destination, video_filter, encoder),
+        (VideoProcessingError,),
+    )
+
+
+def _generate_preview_encoded(source: Path, destination: Path, video_filter: str, encoder: str) -> Path:
     with TemporaryDirectory(prefix="preview-", dir=destination.parent) as directory:
         final = Path(directory) / "preview.mp4"
-        _run(
+        _run(*h264_command((
             "ffmpeg", "-hide_banner", "-loglevel", "error", "-xerror", "-nostdin", "-y",
             "-i", str(source), "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", video_filter,
             "-c:v", "libx264", "-preset", "fast", "-b:v", "800k", "-maxrate", "800k",
             "-bufsize", "1600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(final),
-        )
+        ), encoder, preview=True))
         probe_video(final)
         final.replace(destination)
     return destination

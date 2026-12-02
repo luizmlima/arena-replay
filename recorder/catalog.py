@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import logging
+import os
 import re
 import subprocess
 from dataclasses import dataclass
@@ -14,6 +16,11 @@ from tempfile import TemporaryDirectory
 
 from recorder.continuous import ARENA_ZONE, COURTS
 from video_worker import probe_video
+from video_worker.encoding import h264_command, with_encoder
+from video_worker.exceptions import VideoProcessingError
+
+
+logger = logging.getLogger(__name__)
 
 
 class CatalogError(ValueError):
@@ -162,6 +169,27 @@ def export_ranges(segments: list[Segment], ranges: list[tuple[datetime, datetime
     if any(destination == s.path.resolve() for s in segments):
         raise CatalogError("Destination must not replace a source file.")
     destination.parent.mkdir(parents=True, exist_ok=True)
+    mode = os.environ.get('ARENA_STREAM_COPY', 'aligned').lower()
+    if mode not in ('off', 'aligned', 'hybrid'):
+        raise ValueError('ARENA_STREAM_COPY must be off, aligned or hybrid')
+    full_hour = len(ordered) == 1 and (ordered[0][1]-ordered[0][0]).total_seconds() == 3600
+
+    def operation(encoder):
+        if full_hour and mode != 'off':
+            from recorder.fast_export import export_fast, FastExportError
+            try:
+                result = export_fast(pieces, destination, encoder, hybrid=mode == 'hybrid',
+                                     expected_seconds=3600)
+                logger.info('Fast full-hour export succeeded (%s)', mode)
+                return result
+            except FastExportError as exc:
+                logger.warning('Fast export unavailable; using full exact encode: %s', exc)
+        return _export_ranges_encoded(pieces, destination, encoder)
+
+    return with_encoder(operation, (CatalogError, VideoProcessingError))
+
+
+def _export_ranges_encoded(pieces: list[Piece], destination: Path, encoder: str) -> Path:
     with TemporaryDirectory(prefix="catalog-", dir=destination.parent) as tmp:
         work = Path(tmp)
         names = []
@@ -176,9 +204,9 @@ def export_ranges(segments: list[Segment], ranges: list[tuple[datetime, datetime
             output = work / name
             filters = (f"setpts=PTS-STARTPTS,trim=start={piece.start:.6f}:end={piece.end:.6f},"
                        f"setpts=PTS-STARTPTS,scale={dimensions[0]}:{dimensions[1]},fps=30")
-            _run("ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y", "-i", str(source),
+            _run(*h264_command(("ffmpeg", "-v", "error", "-xerror", "-nostdin", "-y", "-i", str(source),
                  "-map", "0:v:0", "-an", "-vf", filters, "-c:v", "libx264", "-preset", "fast",
-                 "-crf", "20", "-pix_fmt", "yuv420p", str(output))
+                 "-crf", "20", "-pix_fmt", "yuv420p", str(output)), encoder))
             actual = probe_video(output).duration
             if abs(actual - (piece.end - piece.start)) > 0.12:
                 raise CatalogError(f"Decoded duration differs from manifest: {source}")
