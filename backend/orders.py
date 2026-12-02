@@ -38,7 +38,7 @@ class OrderStore:
             if not path.exists() and candidates(path.parent.parent):
                 raise ValueError('Database missing but backups exist. Stop services and restore a verified backup before starting.')
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.with_suffix('.init.lock').open('a') as guard, self.connection() as db:
+        with path.with_suffix('.init.lock').open('a') as guard, self.connection(create=True) as db:
             fcntl.flock(guard, fcntl.LOCK_EX)
             if db.execute('PRAGMA journal_mode').fetchone()[0].lower() != 'wal':
                 db.execute('PRAGMA journal_mode=WAL')
@@ -63,8 +63,17 @@ class OrderStore:
                 db.execute("UPDATE orders SET ready_at=? WHERE status='ready'", (datetime.now(UTC).isoformat(),))
 
     @contextmanager
-    def connection(self):
-        db = sqlite3.connect(self.path, timeout=5)
+    def connection(self, *, create=False):
+        # Only the explicit initialization path may create a database. Runtime
+        # connections must fail closed if the file was lost/unmounted.
+        if self.path.is_symlink() or self.path.parent.is_symlink():
+            raise ValueError('Invalid database path')
+        if self.path.name == 'orders.sqlite3' and self.path.parent.name == 'database':
+            from recorder.backup import RESTORE_MARKER
+            if (self.path.parent.parent / RESTORE_MARKER).exists():
+                raise ValueError('Interrupted database restore. Complete recovery before starting.')
+        mode = 'rwc' if create else 'rw'
+        db = sqlite3.connect(self.path.absolute().as_uri() + '?mode=' + mode, uri=True, timeout=5)
         db.row_factory = sqlite3.Row
         try:
             with db:

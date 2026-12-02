@@ -16,6 +16,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from backend.admin import ASSETS, SECURITY, STATUSES, snapshot, register_order_status, PAID_CENTS_SQL
 from backend.admin_auth import load_credentials, verify
 from backend.orders import OrderStore
+from backend.public_security import PublicGuard
 from recorder.continuous import ARENA_ZONE
 from recorder.settings import Settings, load_settings, save_settings
 from recorder.storage_lock import storage_lock, StorageBusy
@@ -153,6 +154,7 @@ def create_admin_app(storage=Path('storage'), *, testing=False):
             row=db.execute('SELECT * FROM orders WHERE id=?',(str(identifier),)).fetchone()
         if row is None: raise HTTPException(404,'Pedido não encontrado.')
         return response(OrderStore.public(row))
+    app.add_middleware(PublicGuard)
     return app
 
 app=create_admin_app()

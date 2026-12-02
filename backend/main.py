@@ -16,7 +16,7 @@ from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderConflict, OrderStore
 from backend.public_security import PublicGuard, private_file
-from backend.fulfillment import Tickets, filenames, worker
+from backend.fulfillment import Tickets, filenames, worker, worker_lease
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
 from video_worker import generate_preview
@@ -51,22 +51,26 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
 
     @asynccontextmanager
     async def lifespan(app):
-        # Initialize and recover under a shared lock; do not pin storage while idle.
-        with storage_lock(storage):
-            store = order_store()
+        # Acquire ownership before recovering interrupted jobs; a second API
+        # instance must never reset jobs that an active worker still owns.
+        with ExitStack() as owner:
             if enabled:
-                store.recover_interrupted()
-        if not enabled:
-            yield
-            return
-        stop = Event()
-        thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
-        thread.start()
-        try:
-            yield
-        finally:
-            stop.set()
-            thread.join()
+                owner.enter_context(worker_lease(storage))
+            with storage_lock(storage):
+                store = order_store()
+                if enabled:
+                    store.recover_interrupted()
+            if not enabled:
+                yield
+                return
+            stop = Event()
+            thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
+            thread.start()
+            try:
+                yield
+            finally:
+                stop.set()
+                thread.join()
 
     app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan,
                   docs_url=None if public_mode else "/docs",

@@ -1,5 +1,7 @@
 """Single-server development fulfillment worker and temporary download tickets."""
 import hashlib
+import fcntl
+from contextlib import contextmanager
 import hmac
 import logging
 import secrets
@@ -16,6 +18,21 @@ from recorder.catalog import export_ranges, load_catalog
 from recorder.storage_lock import StorageBusy, storage_lock
 
 log = logging.getLogger(__name__)
+
+
+@contextmanager
+def worker_lease(storage: Path):
+    """Only one fulfillment owner may recover or process jobs per storage root."""
+    storage.mkdir(parents=True, exist_ok=True)
+    with (storage / '.fulfillment.lock').open('a') as handle:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError('Another fulfillment worker owns this storage; use one API worker.') from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 def filenames(order: dict) -> list[str]:
