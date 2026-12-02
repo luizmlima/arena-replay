@@ -11,7 +11,7 @@ from threading import Event
 
 from recorder.continuous import ARENA_ZONE
 from recorder.storage_lock import StorageBusy, storage_lock
-from recorder.storage_manager import apply_plan, run
+from recorder.storage_manager import apply_plan, expire_exports_tick, run
 from recorder.settings import Settings, load_settings, minutes
 from recorder.backup import snapshot_locked
 
@@ -95,7 +95,9 @@ def main() -> int:
     last_status = None
     while not stop.is_set():
         try:
-            status = daily_tick(args.storage, datetime.now(UTC))
+            now = datetime.now(UTC)
+            expire_exports_tick(args.storage, now)
+            status = daily_tick(args.storage, now)
             if status != last_status:
                 LOG.info('Maintenance status: %s', status)
             last_status = status

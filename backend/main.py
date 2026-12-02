@@ -236,8 +236,13 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         order = order_store().get(identifier, x_order_token)
         if order is None:
             raise HTTPException(404, 'Order not found')
+        if order['status'] == 'expired':
+            raise HTTPException(410, 'Prazo de download encerrado.')
         if order['status'] != 'ready':
             raise HTTPException(409, 'Files not ready')
+        if not order['download_expires_at']:
+            raise HTTPException(503, 'Prazo de download indisponível.')
+        deadline = int(datetime.fromisoformat(order['download_expires_at']).timestamp())
         files = []
         for name in filenames(order):
             path = storage / 'exports' / 'orders' / str(identifier) / name
@@ -246,7 +251,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             size = path.stat().st_size
             if size <= 0:
                 raise HTTPException(404, 'Download unavailable')
-            files.append({'name': name, 'url': tickets.issue(identifier, name), 'size_bytes': size})
+            files.append({'name': name, 'url': tickets.issue(identifier, name, deadline), 'size_bytes': size})
         return files
 
     @app.get('/api/downloads/{identifier}/{filename}')

@@ -43,6 +43,7 @@ export async function simulatePayment(entry, fetcher = fetch) {
 export async function requestFiles(entry, fetcher = fetch) {
   if (!entry.id) throw new Error('Pedido ainda não foi criado.');
   const response = await fetcher(`/api/orders/${encodeURIComponent(entry.id)}/files`, {headers:{'X-Order-Token':entry.token},cache:'no-store'});
+  if (response.status === 410) throw new Error('Prazo de download encerrado.');
   if (!response.ok) throw new Error('Arquivos ainda indisponíveis.');
   const files = await response.json();
   if (!Array.isArray(files) || files.some(f=>!f||typeof f.name!=='string'||typeof f.url!=='string'||!f.url.startsWith('/api/downloads/')||(f.size_bytes!==undefined&&(!Number.isSafeInteger(f.size_bytes)||f.size_bytes<=0)))) throw new Error('Resposta de download inválida.');

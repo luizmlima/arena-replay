@@ -74,8 +74,10 @@ class Tickets:
     def signature(self, identifier: UUID, filename: str, expires: int) -> str:
         return hmac.new(self.key, f'{identifier}/{filename}/{expires}'.encode(), hashlib.sha256).hexdigest()
 
-    def issue(self, identifier: UUID, filename: str) -> str:
+    def issue(self, identifier: UUID, filename: str, deadline: int | None = None) -> str:
         expires = int(time.time()) + 600
+        if deadline is not None:
+            expires = min(expires, deadline)
         return f'/api/downloads/{identifier}/{filename}?expires={expires}&signature={self.signature(identifier, filename, expires)}'
 
     def valid(self, identifier: UUID, filename: str, expires: int, signature: str) -> bool:

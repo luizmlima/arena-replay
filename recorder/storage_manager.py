@@ -1,4 +1,4 @@
-"""Coordinated retention: dry-run by default; preserve paid/unresolved orders and purchased files."""
+"""Coordinated retention: dry-run by default; preserve unresolved paid orders and expire completed exports."""
 from __future__ import annotations
 import argparse
 import csv
@@ -17,6 +17,7 @@ from uuid import UUID
 from recorder.continuous import COURTS
 from recorder.storage_lock import storage_lock
 from backend.fulfillment import filenames
+from backend.orders import download_deadline
 
 LOG = logging.getLogger(__name__)
 
@@ -34,16 +35,19 @@ def aware(value: str) -> datetime:
     return dt.astimezone(UTC)
 
 
-def protected(storage: Path) -> dict[str, list[tuple[datetime, datetime]]]:
+def protected(storage: Path, now: datetime) -> dict[str, list[tuple[datetime, datetime]]]:
     """Fail closed on missing/unreadable database or malformed unresolved orders."""
     path = storage / 'database' / 'orders.sqlite3'
     if not path.is_file() or path.is_symlink():
         raise ValueError('Order database missing; cannot verify protected recordings.')
     result = {court: [] for court in COURTS}
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
-        rows = db.execute('SELECT id, selection, status FROM orders').fetchall()
-    for identifier, raw, status in rows:
-        if status == 'expired':
+        columns = {row[1] for row in db.execute('PRAGMA table_info(orders)')}
+        ready_column = 'ready_at' if 'ready_at' in columns else 'NULL'
+        rows = db.execute(f'SELECT id, selection, status, {ready_column} FROM orders').fetchall()
+    for identifier, raw, status, ready_at in rows:
+        deadline = download_deadline(ready_at)
+        if status == 'expired' or (status == 'ready' and deadline is not None and now >= deadline):
             continue
         order = json.loads(raw)
         court = order['court']
@@ -94,7 +98,7 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
             raise ValueError(f'Symlink not allowed: {name}')
     if (storage / 'previews' / 'api').is_symlink() or (storage / 'exports' / 'orders').is_symlink():
         raise ValueError('Symlink not allowed in managed storage.')
-    holds = protected(storage)
+    holds = protected(storage, now)
     cutoff = now - timedelta(days=days)
     result = []
     for court in COURTS:
@@ -117,7 +121,8 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
                     continue
                 if end <= cutoff and not any(start < b and a < end for a,b in holds[court]):
                     result.append(Candidate(session,'recording',size))
-    # Only generated API previews, never arbitrary temp or purchased files.
+    result.extend(expired_exports(storage, now))
+    # Only generated API previews, never arbitrary temp files.
     for path in sorted((storage / 'previews' / 'api').glob('*.mp4')):
         if path.is_symlink() or not path.is_file():
             continue
@@ -131,13 +136,59 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
     return result
 
 
+def expired_exports(storage: Path, now: datetime) -> list[Candidate]:
+    """Only complete/expired order folders with known filenames; never follow symlinks."""
+    storage = storage.resolve()
+    db_path = storage / 'database' / 'orders.sqlite3'
+    root = storage / 'exports' / 'orders'
+    if any(p.is_symlink() for p in (storage/'database', db_path, storage/'exports', root)):
+        raise ValueError('Symlink not allowed in managed storage.')
+    if not db_path.is_file():
+        raise ValueError('Order database missing; cannot verify exports.')
+    with closing(sqlite3.connect(db_path.as_uri()+'?mode=ro', uri=True, timeout=5)) as db:
+        if 'ready_at' not in {row[1] for row in db.execute('PRAGMA table_info(orders)')}:
+            return []  # API startup migrates legacy schema; never guess purchase dates.
+        rows = db.execute("SELECT id, selection, ready_at FROM orders WHERE status IN ('ready','expired') AND ready_at IS NOT NULL").fetchall()
+    result = []
+    for identifier, raw, ready_at in rows:
+        deadline = download_deadline(ready_at)
+        if deadline is None or now < deadline:
+            continue
+        folder = root / str(UUID(identifier))
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        allowed = set(filenames(json.loads(raw)))
+        children = list(folder.iterdir())
+        if not allowed or any(p.is_symlink() or not p.is_file() or p.name not in allowed for p in children):
+            LOG.warning('Skipping unverified order folder: %s', folder)
+            continue
+        result.append(Candidate(folder, 'export', sum(p.stat().st_size for p in children)))
+    return result
+
+
+def expire_exports_tick(storage: Path, now: datetime) -> str:
+    """Try frequently, but never interrupt recording, processing or active downloads."""
+    storage = storage.resolve()
+    if not expired_exports(storage, now):
+        return 'idle'
+    from recorder.storage_lock import StorageBusy
+    try:
+        with storage_lock(storage, exclusive=True):
+            for item in expired_exports(storage, now):
+                shutil.rmtree(item.path)
+                LOG.info('DELETE export %s (%d bytes)', item.path, item.size)
+            return 'applied'
+    except StorageBusy:
+        return 'busy'
+
+
 def apply_plan(storage: Path, now: datetime, days: int, apply: bool) -> list[Candidate]:
     """Caller must hold the exclusive storage lock."""
     items = plan(storage, now, days)
     for item in items:
         LOG.info('%s %s %s (%d bytes)', 'DELETE' if apply else 'WOULD DELETE', item.kind, item.path, item.size)
         if apply:
-            if item.kind == 'recording':
+            if item.kind in ('recording', 'export'):
                 shutil.rmtree(item.path)
             else:
                 item.path.unlink()

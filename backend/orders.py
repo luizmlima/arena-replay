@@ -7,9 +7,21 @@ import hmac
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
+
+
+DOWNLOAD_WINDOW = timedelta(hours=2)
+
+
+def download_deadline(ready_at: str | None) -> datetime | None:
+    if ready_at is None:
+        return None
+    value = datetime.fromisoformat(ready_at)
+    if value.utcoffset() is None:
+        raise ValueError('Invalid ready timestamp')
+    return value + DOWNLOAD_WINDOW
 
 
 class OrderConflict(ValueError):
@@ -40,8 +52,15 @@ class OrderStore:
                 status TEXT NOT NULL CHECK(status IN (
                     'pending_payment', 'paid', 'processing', 'ready', 'failed', 'expired'
                 )),
-                created_at TEXT NOT NULL
+                created_at TEXT NOT NULL,
+                ready_at TEXT
             )''')
+            if 'ready_at' not in {row['name'] for row in db.execute('PRAGMA table_info(orders)')}:
+                db.execute('BEGIN IMMEDIATE')
+                db.execute('ALTER TABLE orders ADD COLUMN ready_at TEXT')
+                # Legacy completed orders lack a publication timestamp. Give them one
+                # migration window rather than immediately invalidating paid purchases.
+                db.execute("UPDATE orders SET ready_at=? WHERE status='ready'", (datetime.now(UTC).isoformat(),))
 
     @contextmanager
     def connection(self):
@@ -63,11 +82,16 @@ class OrderStore:
 
     @staticmethod
     def public(row: sqlite3.Row) -> dict:
+        deadline = download_deadline(row['ready_at'])
+        status = row['status']
+        if status == 'ready' and deadline is not None and datetime.now(UTC) >= deadline:
+            status = 'expired'
         return {
             'id': row['id'], **json.loads(row['selection']),
             'duration_seconds': row['duration_seconds'], 'price_cents': row['price_cents'],
-            'currency': row['currency'], 'status': row['status'],
+            'currency': row['currency'], 'status': status,
             'created_at': row['created_at'],
+            'download_expires_at': deadline.isoformat() if deadline else None,
         }
 
     def existing(self, token: UUID, selection: dict) -> dict | None:
@@ -131,9 +155,11 @@ class OrderStore:
 
     def finish(self, identifier: str, success: bool):
         with self.connection() as db:
-            db.execute("UPDATE orders SET status=? WHERE id=? AND status='processing'", ('ready' if success else 'failed', identifier))
+            db.execute("UPDATE orders SET status=?, ready_at=? WHERE id=? AND status='processing'",
+                       ('ready' if success else 'failed', datetime.now(UTC).isoformat() if success else None, identifier))
 
     def ready(self, identifier: UUID) -> dict | None:
         with self.connection() as db:
             row = db.execute("SELECT * FROM orders WHERE id=? AND status='ready'", (str(identifier),)).fetchone()
-        return self.public(row) if row is not None else None
+        order = self.public(row) if row is not None else None
+        return order if order and order['status'] == 'ready' and order['download_expires_at'] else None
