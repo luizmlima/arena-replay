@@ -1,6 +1,8 @@
 import {useEffect,useRef,useState} from 'react';
 import {clock} from './timeline.mjs';
 import TrimSlider from './TrimSlider';
+import {Notice} from './Feedback';
+import {friendlyError} from './feedback.mjs';
 import {clipBounds,createClipPlayback} from './clipPlayback.mjs';
 import {moveMarker,quickRange,previewRange,playbackOffset,trackSpan} from './selection.mjs';
 type Range={start:number;end:number};
@@ -11,6 +13,7 @@ export default function ReplaySelection({court,window:recording,range,cart,onRan
  const duration=(recording.end-recording.start)/1000;
  const [cursor,setCursor]=useState(0),[preview,setPreview]=useState<Preview|null>(null),[busy,setBusy]=useState(false),[player,setPlayer]=useState<'loading'|'ready'|'buffering'|'error'>('loading'),[metadata,setMetadata]=useState(false),[position,setPosition]=useState(0),[error,setError]=useState('');
  const [wholeScale,setWholeScale]=useState(false);
+ const [cancelled,setCancelled]=useState(false);
  const [selectionMode,setSelectionMode]=useState(false);
  const video=useRef<HTMLVideoElement>(null),pending=useRef<AbortController|null>(null);
  const mode=useRef(false),playback=useRef(createClipPlayback());
@@ -57,13 +60,13 @@ export default function ReplaySelection({court,window:recording,range,cart,onRan
  async function load(at=cursor,selected=false){
    if(pending.current)return;
    const next=previewRange(at,duration),controller=new AbortController();pending.current=controller;
-   video.current?.pause();switchMode(selected);setCursor(next.start);setWholeScale(false);setBusy(true);setError('');setPreview(null);setMetadata(false);setPlayer('loading');setPosition(next.start);
+   video.current?.pause();switchMode(selected);setCursor(next.start);setWholeScale(false);setBusy(true);setError('');setCancelled(false);setPreview(null);setMetadata(false);setPlayer('loading');setPosition(next.start);
    try{const result=await requestPreview(court,recording.start+next.start*1000,recording.start+next.end*1000,controller.signal);
      if(!controller.signal.aborted)setPreview({...next,url:result.url});
-   }catch(e){if(!controller.signal.aborted)setError(e instanceof Error?e.message:'Não foi possível gerar a prévia.');}
+   }catch(e){if(!controller.signal.aborted)setError(friendlyError(e,'preview'));}
    finally{if(pending.current===controller){pending.current=null;setBusy(false);}}
  }
- function cancel(){pending.current?.abort();pending.current=null;setBusy(false);setError('Espera interrompida neste dispositivo. O servidor pode continuar preparando a prévia.');}
+ function cancel(){pending.current?.abort();pending.current=null;setBusy(false);setCancelled(true);setError('');}
  function sync(){if(video.current&&preview)setPosition(playbackOffset(preview,video.current.currentTime));}
  function seek(delta:number){const v=video.current;if(!v||!canMark||!preview||!Number.isFinite(v.duration))return;v.currentTime=Math.max(0,Math.min(v.duration,preview.end-preview.start,v.currentTime+delta));sync();}
  function mark(which:'start'|'end'){if(video.current&&preview&&canMark)change(which,playbackOffset(preview,video.current.currentTime));}
@@ -72,7 +75,7 @@ export default function ReplaySelection({court,window:recording,range,cart,onRan
      <label htmlFor="preview-cursor">Assistir a partir de <strong>{time(cursor)}</strong></label>
      <input id="preview-cursor" type="range" min="0" max={Math.max(0,duration-1)} step="1" value={cursor} disabled={busy||duration<=1} aria-valuetext={time(cursor)} onChange={e=>setCursor(Number(e.target.value))}/>
      {busy?<button type="button" className="secondary" onClick={cancel}>Parar de esperar</button>:<button type="button" className="secondary" onClick={()=>void load()}>{preview?'Assistir neste horário':'Assistir prévia'}</button>}
-     {error&&<p role="alert" className="error">{error}</p>}
+     {error&&<Notice kind="error">{error}</Notice>}{cancelled&&<Notice kind="info">Espera interrompida neste aparelho. O servidor pode continuar preparando a prévia.</Notice>}
    </div>
    <div className="player replayPlayer">
      {preview?<><video key={preview.url} ref={video} src={preview.url} controls playsInline preload="metadata"
@@ -85,7 +88,7 @@ export default function ReplaySelection({court,window:recording,range,cart,onRan
        <div className="placeholder" role="status">{busy?<><span className="replaySpinner" aria-hidden="true"/><p>Preparando prévia…</p></>:<><span aria-hidden="true">▶</span><p>Escolha um horário e assista.</p><small>Prévia protegida de até 60 segundos.</small></>}</div>}
    </div>
    {preview&&<div className="previewNow"><small>Prévia: {time(preview.start)} – {time(preview.end)}</small><strong>{time(position)}</strong></div>}
-   {preview&&player==='error'&&<p role="alert" className="error">Não foi possível reproduzir. Tente gerar outra prévia.</p>}
+   {preview&&player==='error'&&<Notice kind="error" onRetry={()=>void load(preview.start,mode.current)}>Não foi possível reproduzir esta prévia.</Notice>}
    <h3 className="compactHeading">Selecione sua jogada</h3>
    <div className="trimScale"><small>{closeScale?'Ajustando na prévia':'Gravação completa'}</small>{preview&&(inPreview?<button type="button" className="quiet" onClick={()=>setWholeScale(closeScale)}>{closeScale?'Ver bloco inteiro':'Ajustar na prévia'}</button>:<button type="button" className="quiet" onClick={()=>{updateRange(quickRange(preview.start,Math.min(30,preview.end-preview.start),duration));switchMode(true);setWholeScale(false);}}>Selecionar nesta prévia</button>)}</div>
    <TrimSlider range={range} scope={scope} saved={savedOffsets} position={preview?position:null} labelTime={time} onRange={updateRange} onDragStart={()=>video.current?.pause()} onSeek={seekTo}/>

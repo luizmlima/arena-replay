@@ -1,5 +1,7 @@
 import {useEffect,useRef,useState} from 'react';
+import {Notice} from './Feedback';
 import {canBuffer,formatBytes,formatRemaining,transfer} from './download.mjs';
+import {downloadError} from './feedback.mjs';
 import {canPrepareShare,canShareFile,shareFile} from './share.mjs';
 import {ticketExpiry,ticketExpired,expiryTime} from './library.mjs';
 export type DownloadFile={name:string;url:string;size_bytes?:number};
@@ -30,7 +32,7 @@ export default function DownloadFiles({files,onBusy}:{files:DownloadFile[];onBus
      await transfer(file.url,file.size_bytes,controller.signal,async chunk=>{if(writable)await writable.write(chunk);else chunks.push(new Uint8Array(chunk));},p=>{if(mounted.current)setProgress(p);});
      if(writable){await writable.close();writable=undefined;if(mounted.current)setMessage('Vídeo salvo com sucesso.');}
      else if(mounted.current){const prepared=new File(chunks,file.name,{type:'video/mp4'});const url=URL.createObjectURL(prepared);objectUrl.current=url;setResult({name:file.name,url,file:prepared});setMessage(forShare&&canShareFile(prepared,navigator)?'Vídeo pronto. Toque em Compartilhar vídeo.':'Transferência concluída. Toque em Salvar vídeo para finalizar.');}
-   }catch(e){if(writable)await writable.abort().catch(()=>{});if(mounted.current){if(controller.signal.aborted||(e instanceof DOMException&&e.name==='AbortError'))setMessage('Download cancelado. Você pode tentar novamente.');else setError(e instanceof Error?e.message:'Não foi possível baixar o vídeo.');}}
+   }catch(e){if(writable)await writable.abort().catch(()=>{});if(mounted.current){if(controller.signal.aborted||(e instanceof DOMException&&e.name==='AbortError'))setMessage('Download cancelado. Você pode tentar novamente.');else setError(downloadError(e));}}
    finally{running.current=null;if(mounted.current){setCurrent(null);setProgress(null);onBusy(false);}}
  }
  async function sharePrepared(file:File){
@@ -49,7 +51,7 @@ export default function DownloadFiles({files,onBusy}:{files:DownloadFile[];onBus
      {prepared&&canShareFile(prepared.file,navigator)?<button type="button" className="secondary shareVideo" disabled={blocked} onClick={()=>void sharePrepared(prepared.file)}>{sharing?'Abrindo compartilhamento…':'Compartilhar vídeo'}</button>:!prepared&&shareable?<button type="button" className="secondary shareVideo" disabled={blocked||expired} onClick={()=>void begin(file,false,true)}>Preparar para compartilhar</button>:<small>Para enviar pelo WhatsApp ou outro aplicativo, salve o vídeo no aparelho e compartilhe o arquivo.</small>}
      {expired&&<small role="status">Link temporário expirado. Renove acima para baixar novamente.</small>}</>}
    </article>;})}
-   {message&&<p className="selectionHint" role="status">{message}</p>}{error&&<p className="error" role="alert">{error}</p>}
+   {message&&<Notice kind="info">{message}</Notice>}{error&&<Notice kind="error">{error}</Notice>}
    <small>{expiry!==undefined?(expiry<=now?'Links temporários expirados.':`Links temporários até ${expiryTime(expiry)} (horário da arena).`):'Links temporários válidos por até 10 minutos.'} Renove se necessário. Não é preciso pagar novamente enquanto o pedido estiver disponível.</small>
  </div>;
 }
