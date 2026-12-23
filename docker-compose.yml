@@ -1,9 +1,25 @@
 services:
   mediamtx:
-    image: bluenviron/mediamtx:1
+    image: bluenviron/mediamtx@sha256:f4834aaaae8fc4ddd120c19e2355d970a3d261202a9050c4fa69e56c55ef8b4a
     container_name: arena-replay-mediamtx
     restart: unless-stopped
+
+    user: "65534:65534"
+    read_only: true
+
+    cap_drop:
+      - ALL
+
+    security_opt:
+      - no-new-privileges:true
+
     environment:
       MTX_RTSPTRANSPORTS: tcp
+      MTX_RTMP: "no"
+      MTX_HLS: "no"
+      MTX_WEBRTC: "no"
+      MTX_SRT: "no"
+      MTX_MOQ: "no"
+
     ports:
-      - "127.0.0.1:8554:8554"
+      - "127.0.0.1:8554:8554/tcp"
