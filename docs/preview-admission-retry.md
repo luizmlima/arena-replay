@@ -1,0 +1,3 @@
+# Preview admission retry
+
+The synthetic 2/4/8/20-client load test completed 34 orders and downloads but admitted only one preview per wave. Keep the one-preview server lock and existing request budgets. Busy responses include Retry-After. The browser retries preview admission responses only (429/503 with explicit numeric Retry-After), adds jitter, allows at most five attempts and 90 seconds of scheduled waits, and aborts when the user cancels or changes the selection. No automatic payment retry or relaxation of security limits. Browser playback, real-camera mixed load and public-proxy client IP handling require later validation. This is not a persistent server-side queue and cannot guarantee every request during sustained overload.

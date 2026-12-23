@@ -85,7 +85,7 @@ export default function ReplaySelection({court,window:recording,range,cart,onRan
        onPlay={handlePlay} onEnded={()=>{if(mode.current)playback.current.ended();sync();}}
        onTimeUpdate={()=>{checkPlayback();sync();}} onSeeked={()=>{checkPlayback();sync();}} onError={()=>{setPlayer('error');setMetadata(false);}}/>
        {(player==='loading'||player==='buffering')&&<div className="playerOverlay" role="status"><span className="replaySpinner" aria-hidden="true"/>Carregando vídeo…</div>}</>:
-       <div className="placeholder" role="status">{busy?<><span className="replaySpinner" aria-hidden="true"/><p>Preparando prévia…</p></>:<><span aria-hidden="true">▶</span><p>Escolha um horário e assista.</p><small>Prévia protegida de até 60 segundos.</small></>}</div>}
+       <div className="placeholder" role="status">{busy?<><span className="replaySpinner" aria-hidden="true"/><p>Preparando prévia…</p><small>Se o servidor estiver ocupado, tentaremos novamente.</small></>:<><span aria-hidden="true">▶</span><p>Escolha um horário e assista.</p><small>Prévia protegida de até 60 segundos.</small></>}</div>}
    </div>
    {preview&&<div className="previewNow"><small>Prévia: {time(preview.start)} – {time(preview.end)}</small><strong>{time(position)}</strong></div>}
    {preview&&player==='error'&&<Notice kind="error" onRetry={()=>void load(preview.start,mode.current)}>Não foi possível reproduzir esta prévia.</Notice>}

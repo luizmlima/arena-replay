@@ -8,11 +8,12 @@ import Cart from './Cart';
 import {Notice,Skeleton} from './Feedback';
 import {contentState,friendlyError} from './feedback.mjs';
 import {cartMode,readCart,saveCart} from './cart.mjs';
+import {fetchPreviewWithRetry} from './previewRetry.mjs';
 type Court={id:string;name:string};type Segment={start:string;end:string};type Range={start:number;end:number};type Window=Range&{day:string;hour:string};type Quote={price_cents:number;duration_seconds:number};type Mode='replay'|'full_hour';
 const money=(cents:number)=>new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL'}).format(cents/100);
 const elapsed=(s:number)=>`${Math.floor(s/60)}:${String(Math.floor(s%60)).padStart(2,'0')}`;
 const dateLabel=(d:string)=>d.split('-').reverse().join('/');
-async function api<T>(path:string,body?:unknown,signal?:AbortSignal):Promise<T>{const r=await fetch(path,{signal,...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});if(!r.ok){let detail='Falha na comunicação com o servidor.';try{const e=await r.json();if(typeof e.detail==='string')detail=e.detail;}catch{}throw new Error(`${r.status}: ${detail}`);}return r.json() as Promise<T>;}
+async function api<T>(path:string,body?:unknown,signal?:AbortSignal):Promise<T>{const fetcher=body!==undefined&&/^\/api\/courts\/court0[1-4]\/preview$/.test(path)?fetchPreviewWithRetry:fetch;const r=await fetcher(path,{signal,...(body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)})});if(!r.ok){let detail='Falha na comunicação com o servidor.';try{const e=await r.json();if(typeof e.detail==='string')detail=e.detail;}catch{}throw new Error(`${r.status}: ${detail}`);}return r.json() as Promise<T>;}
 function App(){
  const [courts,setCourts]=useState<Court[]>([]),[court,setCourt]=useState(''),[segments,setSegments]=useState<Segment[]>([]),[day,setDay]=useState(''),[active,setActive]=useState<number|null>(null),[from,setFrom]=useState(0),[to,setTo]=useState(15),[cart,setCart]=useState<Range[]>([]),[quoted,setQuoted]=useState<{key:string;value:Quote}|null>(null),[error,setError]=useState(''),[quoteError,setQuoteError]=useState(''),[selectionNotice,setSelectionNotice]=useState(''),[lastAdded,setLastAdded]=useState(''),[loading,setLoading]=useState(true),[refresh,setRefresh]=useState(0);
  const [libraryRequest,setLibraryRequest]=useState(0);

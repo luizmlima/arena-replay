@@ -146,3 +146,27 @@ def test_simulated_payment_capacity_http_response(tmp_path, monkeypatch):
     denied = client.post(f'/api/orders/{second}/simulate-payment',headers=headers)
     assert denied.status_code == 503 and denied.headers['retry-after'] == '60'
     assert store.get(second,second_token)['status'] == 'pending_payment'
+
+
+def test_preview_busy_has_retry_after(tmp_path, monkeypatch):
+    from threading import Event
+    start = datetime.now(UTC)-timedelta(minutes=2)
+    monkeypatch.setattr('backend.main.load_catalog', lambda *_: [Segment(tmp_path/'a.ts', start, start+timedelta(seconds=60))])
+    entered, release = Event(), Event()
+    def generate(source, dest, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        dest.write_bytes(b'preview')
+    monkeypatch.setattr('backend.main.generate_preview', generate)
+    app = create_app(tmp_path)
+    data = {'start':start.isoformat(),'end':(start+timedelta(seconds=10)).isoformat()}
+    path = '/api/courts/court01/preview'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(TestClient(app).post, path, json=data)
+        try:
+            assert entered.wait(5)
+            denied = TestClient(app).post(path,json=data)
+            assert denied.status_code == 429 and denied.headers['retry-after'] == '5'
+        finally:
+            release.set()
+        assert first.result(timeout=5).status_code == 200

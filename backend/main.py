@@ -291,7 +291,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         if ranges[0][1] - ranges[0][0] > timedelta(seconds=60):
             raise HTTPException(422, 'Preview is limited to 60 seconds in this prototype.')
         if not preview_lock.acquire(blocking=False):
-            raise HTTPException(429, 'Another preview is being generated.')
+            raise HTTPException(429, 'Another preview is being generated.', headers={'Retry-After': '5'})
         try:
             if previews.is_symlink() or previews.parent.is_symlink():
                 raise HTTPException(503, 'Preview storage unavailable')
