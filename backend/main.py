@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
-from backend.orders import OrderConflict, OrderStore
+from backend.orders import OrderCapacity, OrderConflict, OrderStore
 from backend.public_security import (PublicGuard, private_file, safe_validation_error,
                                      preview_capacity, PREVIEW_TTL_SECONDS)
 from backend.fulfillment import Tickets, filenames, worker, worker_lease
@@ -220,6 +220,8 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             if existing is not None:
                 return existing
             return store.create(x_order_token, selection, quote(court, request))
+        except OrderCapacity as exc:
+            raise HTTPException(503, str(exc), headers={'Retry-After': '60'}) from None
         except OrderConflict as exc:
             raise HTTPException(409, str(exc)) from None
 
@@ -238,7 +240,10 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
     def simulate_payment(identifier: UUID, x_order_token: UUID4 = Header()):
         if not enabled:
             raise HTTPException(404, 'Test payments disabled')
-        order = order_store().mark_test_paid(identifier, x_order_token)
+        try:
+            order = order_store().mark_test_paid(identifier, x_order_token)
+        except OrderCapacity as exc:
+            raise HTTPException(503, str(exc), headers={'Retry-After': '60'}) from None
         if order is None:
             raise HTTPException(404, 'Order not found')
         return order

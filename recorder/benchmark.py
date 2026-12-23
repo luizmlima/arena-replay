@@ -54,6 +54,25 @@ def host_stats():
     return sum(values), values[3] + values[4], mem['MemTotal'], mem['MemAvailable'], values[4]
 
 
+def cpu_temperature_c(root: Path = Path('/sys/class/hwmon')):
+    """Highest Intel core/package temperature, or None if unavailable."""
+    values = []
+    for sensor in root.glob('hwmon*'):
+        try:
+            if (sensor / 'name').read_text().strip() != 'coretemp':
+                continue
+            for probe in sensor.glob('temp*_input'):
+                try:
+                    value = int(probe.read_text()) / 1000
+                    if -20 <= value <= 150:
+                        values.append(value)
+                except (OSError, ValueError):
+                    continue
+        except OSError:
+            continue
+    return max(values, default=None)
+
+
 def loopback_bytes():
     for line in Path('/proc/net/dev').read_text().splitlines():
         if line.split(':',1)[0].strip() == 'lo':
@@ -303,7 +322,7 @@ def run(args):
         cycle = 0
         full_hour_started = False
         fields = ['elapsed_s', 'phase', 'host_cpu_pct', 'host_ram_used_mib', 'host_ram_available_mib',
-                  'disk_free_gib', 'disk_growth_mib', 'host_iowait_pct', 'loopback_rx_mbps', 'loopback_tx_mbps', 'publisher_cpu_pct_one_core', 'recorder_cpu_pct_one_core', 'api_cpu_pct_one_core']
+                  'disk_free_gib', 'disk_growth_mib', 'cpu_temperature_c', 'host_iowait_pct', 'loopback_rx_mbps', 'loopback_tx_mbps', 'publisher_cpu_pct_one_core', 'recorder_cpu_pct_one_core', 'api_cpu_pct_one_core']
         for c in COURTS:
             fields += [c + '_state', c + '_segments', c + '_manifest_seconds']
         with (run_dir / 'metrics.csv').open('w', newline='') as f:
@@ -331,6 +350,7 @@ def run(args):
                        'host_cpu_pct': round(cpu, 2), 'host_ram_used_mib': round((total_mem - avail_mem)/1024, 1),
                        'host_ram_available_mib': round(avail_mem/1024, 1), 'disk_free_gib': round(disk/GIB, 3),
                        'disk_growth_mib': round((baseline_free-disk)/1024**2, 1),
+                       'cpu_temperature_c': cpu_temperature_c(),
                        'host_iowait_pct': round(io_pct, 2), 'loopback_rx_mbps': rx, 'loopback_tx_mbps': tx}
                 for k in groups:
                     row[k+'_cpu_pct_one_core'] = round(max(0, ticks[k]-previous_ticks[k])*100/HZ/(now-previous_time), 2)
@@ -342,6 +362,8 @@ def run(args):
                 writer.writerow(row)
                 f.flush()
                 samples.append(row)
+                if row['cpu_temperature_c'] is not None and row['cpu_temperature_c'] >= 95:
+                    raise RuntimeError('CPU temperature reached 95 C; benchmark stopped for review')
                 if disk < reserve:
                     raise RuntimeError('Free-space reserve reached; benchmark stopped safely')
                 if elapsed >= duration and not jobs:
@@ -393,8 +415,16 @@ def run(args):
             errors.append('Requested full-hour order was not completed')
         if status == 'completed' and any(v < 95 for v in coverage.values()):
             errors.append('Manifest coverage below 95% on at least one court (approximate)')
+        nonrecording = {c:sum(r[c+'_state']!='recording' for r in samples if r['elapsed_s']>2*args.segment_seconds+15) for c in COURTS}
+        if status == 'completed' and any(nonrecording.values()):
+            errors.append('Non-recording samples after warmup; inspect recorder logs')
+        temperatures = [r['cpu_temperature_c'] for r in samples if r['cpu_temperature_c'] is not None]
         report = {'status': status if not errors else 'review_required', 'synthetic': True,
                   'requested_minutes': args.minutes, 'sampled_seconds': elapsed,
+                  'encoder_requested': os.getenv('ARENA_VIDEO_ENCODER', 'cpu'),
+                  'video_concurrency_requested': os.getenv('ARENA_VIDEO_CONCURRENCY', '2'),
+                  'cpu_temperature_peak_c': max(temperatures, default=None),
+                  'cpu_temperature_samples': len(temperatures),
                   'source_size': args.size, 'fps': args.fps, 'requested_mbps_per_camera': args.bitrate_mbps,
                   'measured_fixture_mbps': round(actual_mbps, 3), 'segment_seconds': args.segment_seconds,
                   'host_cpu_peak_pct': max((r['host_cpu_pct'] for r in samples), default=None),
@@ -406,7 +436,7 @@ def run(args):
                   'ram_available_min_mib': min((r['host_ram_available_mib'] for r in samples),default=None),
                   'disk_free_min_gib': min((r['disk_free_gib'] for r in samples),default=None),
                   'manifest_counts_and_seconds': final_counts, 'approximate_coverage_pct': coverage,
-                  'camera_nonrecording_samples_after_warmup': {c:sum(r[c+'_state']!='recording' for r in samples if r['elapsed_s']>2*args.segment_seconds+15) for c in COURTS},
+                  'camera_nonrecording_samples_after_warmup': nonrecording,
                   'jobs': results, 'errors': errors}
         (run_dir / 'summary.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
         print(json.dumps(report, indent=2), flush=True)

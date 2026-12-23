@@ -16,6 +16,9 @@ from zoneinfo import ZoneInfo
 DOWNLOAD_WINDOW = timedelta(hours=2)
 PAYMENT_ZONE = ZoneInfo('America/Fortaleza')
 PAYMENT_CUTOFF = time(4)
+# Pilot admission limits, not provider-side payment limits.
+MAX_PENDING_ORDERS = 300
+MAX_TEST_PAID_QUEUE = 32
 
 
 def payment_deadline(created_at: str) -> datetime:
@@ -65,6 +68,10 @@ class OrderConflict(ValueError):
     """The checkout token has already been used for another selection."""
 
 
+class OrderCapacity(RuntimeError):
+    """Temporary admission limit; an existing checkout remains retryable."""
+
+
 class OrderStore:
     def __init__(self, path: Path):
         self.path = path
@@ -92,6 +99,7 @@ class OrderStore:
                 created_at TEXT NOT NULL,
                 ready_at TEXT
             )''')
+            db.execute('CREATE INDEX IF NOT EXISTS orders_status_idx ON orders(status)')
             if 'ready_at' not in {row['name'] for row in db.execute('PRAGMA table_info(orders)')}:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute('ALTER TABLE orders ADD COLUMN ready_at TEXT')
@@ -159,6 +167,12 @@ class OrderStore:
                 if row['selection'] != payload:
                     raise OrderConflict('Checkout token already used for another selection.')
                 return self.public(row)
+            pending = db.execute("SELECT COUNT(*) FROM orders WHERE status='pending_payment'").fetchone()[0]
+            if pending >= MAX_PENDING_ORDERS:
+                # Reclaim expired pilot checkouts before rejecting new ones.
+                pending -= expire_pending(db, datetime.now(UTC))
+                if pending >= MAX_PENDING_ORDERS:
+                    raise OrderCapacity('Too many pending orders. Please retry later.')
             identifier = str(uuid4())
             db.execute('''INSERT INTO orders
                 (id, token_hash, selection, duration_seconds, price_cents, currency, status, created_at)
@@ -183,6 +197,10 @@ class OrderStore:
                 return None
             if row['status'] == 'pending_payment':
                 status = effective_status(row['status'], row['ready_at'], row['created_at'], datetime.now(UTC))
+                if status == 'pending_payment':
+                    queued = db.execute("SELECT COUNT(*) FROM orders WHERE status IN ('paid','processing')").fetchone()[0]
+                    if queued >= MAX_TEST_PAID_QUEUE:
+                        raise OrderCapacity('Test fulfillment queue full. Please retry later.')
                 db.execute('UPDATE orders SET status=? WHERE id=?', ('paid' if status == 'pending_payment' else 'expired', str(identifier)))
             return self.public(db.execute('SELECT * FROM orders WHERE id=?', (str(identifier),)).fetchone())
 

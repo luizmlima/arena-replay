@@ -107,6 +107,10 @@ class PublicGuard:
         self.slots = BoundedSemaphore(32)
         self.catalog_slots = BoundedSemaphore(4)
         self.media_slots = BoundedSemaphore(8)
+        # Slow uploads and checkout writes must not exhaust all API slots.
+        self.write_slots = BoundedSemaphore(12)
+        self.order_slots = BoundedSemaphore(8)
+        self.order_read_slots = BoundedSemaphore(8)
 
     async def __call__(self, scope, receive, send):
         if scope['type'] != 'http' or not scope['path'].startswith('/api/'):
@@ -114,7 +118,15 @@ class PublicGuard:
         path = scope['path']
         acquired = []
         needed = [self.slots]
-        if group_for(path, scope['method']) in ('catalog', 'preview'):
+        method = scope['method']
+        group = group_for(path, method)
+        if method in ('POST', 'PUT', 'PATCH'):
+            needed.append(self.write_slots)
+        if group == 'order':
+            needed.append(self.order_slots)
+        if method in ('GET', 'HEAD') and path.startswith('/api/orders/'):
+            needed.append(self.order_read_slots)
+        if group in ('catalog', 'preview'):
             needed.append(self.catalog_slots)
         if path.startswith(('/api/previews/', '/api/downloads/')):
             needed.append(self.media_slots)
