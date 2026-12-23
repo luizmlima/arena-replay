@@ -120,13 +120,16 @@ def export_clip(source: str | Path, clip: ClipRange, destination: str | Path) ->
     return export_highlights(source, [clip], destination)
 
 
-def generate_preview(source: str | Path, destination: str | Path) -> Path:
-    """Create a reusable low-resolution preview with a burned-in static watermark."""
+def generate_preview(source: str | Path, destination: str | Path, *,
+                     clip: ClipRange | None = None) -> Path:
+    """Create a low-resolution watermarked preview; optionally trim in the same pass."""
     source = Path(source).resolve()
     destination = Path(destination).resolve()
     if source == destination or destination.suffix.lower() != ".mp4":
         raise InvalidSelectionError("Preview must be a different MP4 file.")
-    probe_video(source)
+    info = probe_video(source)
+    if clip is not None and clip.end > info.duration + 0.12:
+        raise InvalidSelectionError("Preview extends beyond the source video.")
     destination.parent.mkdir(parents=True, exist_ok=True)
     video_filter = (
         "scale=-2:'min(480,trunc(ih/2)*2)',"
@@ -134,13 +137,18 @@ def generate_preview(source: str | Path, destination: str | Path) -> Path:
         "fontsize=h/14:box=1:boxcolor=black@0.35:boxborderw=5:"
         "x=(w-tw)/2:y=(h-th)/2"
     )
+    if clip is not None:
+        video_filter = (f"setpts=PTS-STARTPTS,trim=start={clip.start:.6f}:end={clip.end:.6f},"
+                        f"setpts=PTS-STARTPTS,fps=30,{video_filter}")
     return with_encoder(
-        lambda encoder: _generate_preview_encoded(source, destination, video_filter, encoder),
+        lambda encoder: _generate_preview_encoded(source, destination, video_filter, encoder,
+                                                  expected=clip.duration if clip else None),
         (VideoProcessingError,),
     )
 
 
-def _generate_preview_encoded(source: Path, destination: Path, video_filter: str, encoder: str) -> Path:
+def _generate_preview_encoded(source: Path, destination: Path, video_filter: str, encoder: str,
+                              *, expected: float | None = None) -> Path:
     with TemporaryDirectory(prefix="preview-", dir=destination.parent) as directory:
         final = Path(directory) / "preview.mp4"
         _run(*h264_command((
@@ -149,6 +157,10 @@ def _generate_preview_encoded(source: Path, destination: Path, video_filter: str
             "-c:v", "libx264", "-preset", "fast", "-b:v", "800k", "-maxrate", "800k",
             "-bufsize", "1600k", "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(final),
         ), encoder, preview=True))
-        probe_video(final)
+        info = probe_video(final)
+        if info.codec != "h264" or info.height > 480:
+            raise VideoProcessingError("Unexpected preview format.")
+        if expected is not None and abs(info.duration - expected) > 0.12:
+            raise VideoProcessingError("Decoded preview duration differs from selection.")
         final.replace(destination)
     return destination

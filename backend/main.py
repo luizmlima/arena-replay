@@ -22,7 +22,7 @@ from backend.public_security import (PublicGuard, private_file, safe_validation_
 from backend.fulfillment import Tickets, filenames, worker, worker_lease
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
-from video_worker import generate_preview
+from video_worker import ClipRange, generate_preview
 from recorder.storage_lock import StorageBusy, storage_lock
 
 log = logging.getLogger(__name__)
@@ -299,10 +299,15 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
             if not preview_capacity(previews):
                 raise HTTPException(503, 'Preview storage temporarily unavailable')
             identifier = uuid4()
-            with TemporaryDirectory(prefix='api-preview-', dir=previews) as temp:
-                raw = export_ranges(segments, ranges, Path(temp) / 'raw.mp4')
-                output = previews / f'{identifier}.mp4'
-                generate_preview(raw, output)
+            output = previews / f'{identifier}.mp4'
+            pieces = select_range(segments, *ranges[0])
+            if os.environ.get('ARENA_PREVIEW_SINGLE_PASS', '1') == '1' and len(pieces) == 1:
+                piece = pieces[0]
+                generate_preview(piece.segment.path, output, clip=ClipRange(piece.start, piece.end))
+            else:
+                with TemporaryDirectory(prefix='api-preview-', dir=previews) as temp:
+                    raw = export_ranges(segments, ranges, Path(temp) / 'raw.mp4')
+                    generate_preview(raw, output)
             if not preview_capacity(previews):
                 output.unlink(missing_ok=True)
                 raise HTTPException(503, 'Preview storage temporarily unavailable')

@@ -76,3 +76,32 @@ def test_real_preview(tmp_path):
     assert probe_video(path).duration == pytest.approx(2, abs=0.12)
     assert probe_video(path).height <= 480
     assert list(path.parent.iterdir()) == [path]
+
+
+@pytest.mark.parametrize('switch,split,fast', [('1',False,True),('1',True,False),('0',False,False)])
+def test_preview_selects_safe_pipeline(tmp_path, monkeypatch, switch, split, fast):
+    monkeypatch.setenv('ARENA_PREVIEW_SINGLE_PASS',switch)
+    segments = [Segment(tmp_path/'a.ts',BASE,BASE+timedelta(seconds=10 if split else 60))]
+    if split:
+        segments.append(Segment(tmp_path/'b.ts',BASE+timedelta(seconds=10),BASE+timedelta(seconds=60)))
+    monkeypatch.setattr('backend.main.load_catalog',lambda *_: segments)
+    exports, previews = [], []
+    def export(*args):
+        exports.append(args)
+        return args[-1]
+    def preview(source,dest,**kw):
+        previews.append((source,kw))
+        dest.write_bytes(b'watermarked')
+    monkeypatch.setattr('backend.main.export_ranges',export)
+    monkeypatch.setattr('backend.main.generate_preview',preview)
+    client = TestClient(create_app(tmp_path))
+    response = client.post('/api/courts/court01/preview',json=rng(2,22))
+    assert response.status_code == 200
+    assert response.json()['watermarked'] is True
+    assert len(previews) == 1
+    assert len(exports) == (0 if fast else 1)
+    if fast:
+        assert previews[0][0] == segments[0].path
+        assert (previews[0][1]['clip'].start,previews[0][1]['clip'].end) == (2,22)
+    else:
+        assert previews[0][0].name == 'raw.mp4' and previews[0][1] == {}

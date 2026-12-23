@@ -102,6 +102,7 @@ def test_preview_rejects_low_disk_before_export(client, monkeypatch):
     Usage = namedtuple('Usage', 'total used free')
     monkeypatch.setattr('backend.public_security.shutil.disk_usage', lambda _: Usage(100,99,1))
     monkeypatch.setattr('backend.main.export_ranges', lambda *_: pytest.fail('export must not start'))
+    monkeypatch.setattr('backend.main.generate_preview', lambda *a, **kw: pytest.fail('preview must not start'))
     assert client.post(PREVIEW, json=selection()).status_code == 503
 
 
@@ -112,6 +113,7 @@ def test_preview_cache_budget(tmp_path, client, monkeypatch):
     folder = tmp_path/'previews'/'api'; folder.mkdir(parents=True)
     (folder/f'{uuid4()}.mp4').write_bytes(b'12345678')
     monkeypatch.setattr('backend.main.export_ranges', lambda *_: pytest.fail('export must not start'))
+    monkeypatch.setattr('backend.main.generate_preview', lambda *a, **kw: pytest.fail('preview must not start'))
     assert client.post(PREVIEW, json=selection()).status_code == 503
 
 
@@ -120,7 +122,7 @@ def test_preview_budget_rechecked_after_generation(tmp_path, client, monkeypatch
     monkeypatch.setattr(guard, 'PREVIEW_CACHE_MAX_BYTES', 8)
     monkeypatch.setattr(guard, 'PREVIEW_FREE_RESERVE_BYTES', 0)
     monkeypatch.setattr('backend.main.export_ranges', lambda *args: args[-1])
-    monkeypatch.setattr('backend.main.generate_preview', lambda raw, dest: dest.write_bytes(b'123456789'))
+    monkeypatch.setattr('backend.main.generate_preview', lambda raw, dest, **kw: dest.write_bytes(b'123456789'))
     assert client.post(PREVIEW, json=selection()).status_code == 503
     assert list((tmp_path/'previews'/'api').iterdir()) == []
 
@@ -129,6 +131,7 @@ def test_preview_write_refuses_symlink_parent(tmp_path, client, monkeypatch):
     external = tmp_path/'external'; external.mkdir()
     (tmp_path/'previews').symlink_to(external, target_is_directory=True)
     monkeypatch.setattr('backend.main.export_ranges', lambda *_: pytest.fail('export must not start'))
+    monkeypatch.setattr('backend.main.generate_preview', lambda *a, **kw: pytest.fail('preview must not start'))
     assert client.post(PREVIEW, json=selection()).status_code == 503
     assert list(external.iterdir()) == []
 
