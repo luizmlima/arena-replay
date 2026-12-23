@@ -19,7 +19,7 @@ from uuid import UUID
 from recorder.continuous import COURTS
 from recorder.storage_lock import storage_lock
 from backend.fulfillment import filenames
-from backend.orders import download_deadline
+from backend.orders import download_deadline, payment_deadline, expire_pending
 from backend.public_security import PREVIEW_TTL_SECONDS
 
 LOG = logging.getLogger(__name__)
@@ -130,9 +130,11 @@ def protected(storage: Path, now: datetime) -> dict[str, list[tuple[datetime, da
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
         columns = {row[1] for row in db.execute('PRAGMA table_info(orders)')}
         ready_column = 'ready_at' if 'ready_at' in columns else 'NULL'
-        rows = db.execute(f'SELECT id, selection, status, {ready_column} FROM orders').fetchall()
-    for identifier, raw, status, ready_at in rows:
+        rows = db.execute(f'SELECT id, selection, status, {ready_column}, created_at FROM orders').fetchall()
+    for identifier, raw, status, ready_at, created_at in rows:
         deadline = download_deadline(ready_at)
+        if status == 'pending_payment' and now >= payment_deadline(created_at):
+            continue
         if status == 'expired' or (status == 'ready' and deadline is not None and now >= deadline):
             continue
         order = json.loads(raw)
@@ -145,7 +147,7 @@ def protected(storage: Path, now: datetime) -> dict[str, list[tuple[datetime, da
             names = filenames(order)
             if not folder.is_symlink() and names and all((folder / n).is_file() and not (folder / n).is_symlink() and (folder / n).stat().st_size > 0 for n in names):
                 continue
-        # Pending orders are deliberately retained until a safe expiry policy exists.
+        # Only unexpired pending orders and unresolved paid orders hold sources.
         result[court].extend(ranges)
     return result
 
@@ -273,6 +275,16 @@ def expire_exports_tick(storage: Path, now: datetime) -> str:
 def apply_plan(storage: Path, now: datetime, days: int, apply: bool) -> list[Candidate]:
     """Caller must hold the exclusive storage lock."""
     items = plan(storage, now, days)
+    if apply:
+        # Existing DB only, no implicit recreation. Exclusive storage lock prevents
+        # checkout/fulfillment from racing with the retention plan.
+        path = storage.resolve() / 'database' / 'orders.sqlite3'
+        with closing(sqlite3.connect(path.as_uri() + '?mode=rw', uri=True, timeout=5)) as db:
+            with db:
+                db.execute('BEGIN IMMEDIATE')
+                expired = expire_pending(db, now)
+        if expired:
+            LOG.info('Expired %d unpaid pilot orders; history preserved', expired)
     for item in items:
         LOG.info('%s %s %s (%d bytes)', 'DELETE' if apply else 'WOULD DELETE', item.kind, item.path, item.size)
         if apply:

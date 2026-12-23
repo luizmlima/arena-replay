@@ -249,7 +249,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         if order is None:
             raise HTTPException(404, 'Order not found')
         if order['status'] == 'expired':
-            raise HTTPException(410, 'Prazo de download encerrado.')
+            raise HTTPException(410, 'Prazo do pedido encerrado.' if not order['download_expires_at'] else 'Prazo de download encerrado.')
         if order['status'] != 'ready':
             raise HTTPException(409, 'Files not ready')
         if not order['download_expires_at']:

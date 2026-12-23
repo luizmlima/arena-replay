@@ -11,7 +11,7 @@ import sqlite3
 from uuid import UUID
 
 from backend.fulfillment import filenames
-from backend.orders import download_deadline
+from backend.orders import download_deadline, effective_status
 from backend.public_security import private_file
 from recorder.backup import DB, RESTORE_MARKER, candidates, check_database, verify_snapshot
 from recorder.settings import load_settings
@@ -43,11 +43,9 @@ def inspect(storage: Path) -> dict:
             missing = 0
             with closing(sqlite3.connect(db_path.as_uri()+'?mode=ro', uri=True, timeout=5)) as db:
                 db.row_factory = sqlite3.Row
-                for row in db.execute('SELECT id, selection, status, ready_at FROM orders'):
-                    status = row['status']
+                for row in db.execute('SELECT id, selection, status, ready_at, created_at FROM orders'):
+                    status = effective_status(row['status'], row['ready_at'], row['created_at'], now)
                     deadline = download_deadline(row['ready_at'])
-                    if status == 'ready' and deadline and now >= deadline:
-                        status = 'expired'
                     counts[status] = counts.get(status, 0) + 1
                     if status == 'ready':
                         names = filenames(json.loads(row['selection']))
@@ -56,7 +54,7 @@ def inspect(storage: Path) -> dict:
                             missing += 1
             report('purchased_files', 'fail' if missing else 'ok', missing_or_invalid_orders=missing, counts=counts)
             if counts.get('pending_payment') or counts.get('failed'):
-                report('retention_holds', 'warn', pending=counts.get('pending_payment',0), failed=counts.get('failed',0), reason='Unresolved orders can retain source recordings; review payment lifecycle before commercial use.')
+                report('retention_holds', 'warn', pending=counts.get('pending_payment',0), failed=counts.get('failed',0), reason='Pending orders hold recordings until 04:00; failed paid orders require review. Real payment reconciliation is not implemented.')
         except (OSError, ValueError, TypeError, KeyError, sqlite3.Error):
             report('database_read', 'fail', reason='Database unavailable or incompatible; no automatic repair attempted.')
         try:

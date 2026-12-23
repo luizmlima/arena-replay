@@ -7,12 +7,49 @@ import hmac
 import json
 import sqlite3
 from contextlib import contextmanager
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from pathlib import Path
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 
 DOWNLOAD_WINDOW = timedelta(hours=2)
+PAYMENT_ZONE = ZoneInfo('America/Fortaleza')
+PAYMENT_CUTOFF = time(4)
+
+
+def payment_deadline(created_at: str) -> datetime:
+    """Next 04:00 local time, strictly after order creation."""
+    value = datetime.fromisoformat(created_at)
+    if value.utcoffset() is None:
+        raise ValueError('Invalid order timestamp')
+    local = value.astimezone(PAYMENT_ZONE)
+    cutoff = datetime.combine(local.date(), PAYMENT_CUTOFF, PAYMENT_ZONE)
+    if local >= cutoff:
+        cutoff += timedelta(days=1)
+    return cutoff.astimezone(UTC)
+
+
+def effective_status(status: str, ready_at: str | None, created_at: str, now: datetime) -> str:
+    if status == 'pending_payment' and now >= payment_deadline(created_at):
+        return 'expired'
+    if status == 'ready':
+        deadline = download_deadline(ready_at)
+        if deadline is not None and now >= deadline:
+            return 'expired'
+    return status
+
+
+def expire_pending(db: sqlite3.Connection, now: datetime) -> int:
+    """Pilot only: no real payment provider exists yet. Caller serializes writes.
+
+    Production integration must reconcile provider state before releasing holds.
+    """
+    rows = db.execute("SELECT id, created_at FROM orders WHERE status='pending_payment'").fetchall()
+    ids = [(row[0],) for row in rows if now >= payment_deadline(row[1])]
+    db.executemany("UPDATE orders SET status='expired' WHERE id=? AND status='pending_payment'", ids)
+    return len(ids)
+
 
 
 def download_deadline(ready_at: str | None) -> datetime | None:
@@ -92,14 +129,13 @@ class OrderStore:
     @staticmethod
     def public(row: sqlite3.Row, *, now: datetime | None = None) -> dict:
         deadline = download_deadline(row['ready_at'])
-        status = row['status']
-        if status == 'ready' and deadline is not None and (now or datetime.now(UTC)) >= deadline:
-            status = 'expired'
+        status = effective_status(row['status'], row['ready_at'], row['created_at'], now or datetime.now(UTC))
         return {
             'id': row['id'], **json.loads(row['selection']),
             'duration_seconds': row['duration_seconds'], 'price_cents': row['price_cents'],
             'currency': row['currency'], 'status': status,
             'created_at': row['created_at'],
+            'payment_expires_at': payment_deadline(row['created_at']).isoformat(),
             'download_expires_at': deadline.isoformat() if deadline else None,
         }
 
@@ -146,7 +182,8 @@ class OrderStore:
             if row is None or not hmac.compare_digest(row['token_hash'], self.digest(token)):
                 return None
             if row['status'] == 'pending_payment':
-                db.execute("UPDATE orders SET status='paid' WHERE id=?", (str(identifier),))
+                status = effective_status(row['status'], row['ready_at'], row['created_at'], datetime.now(UTC))
+                db.execute('UPDATE orders SET status=? WHERE id=?', ('paid' if status == 'pending_payment' else 'expired', str(identifier)))
             return self.public(db.execute('SELECT * FROM orders WHERE id=?', (str(identifier),)).fetchone())
 
     def recover_interrupted(self):

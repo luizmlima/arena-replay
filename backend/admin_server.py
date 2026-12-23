@@ -138,7 +138,7 @@ def create_admin_app(storage=Path('storage'), *, testing=False):
             filters.append('created_at >= ?');args.append(datetime.combine(start,datetime.min.time(),ARENA_ZONE).astimezone(UTC).isoformat())
         if end:
             filters.append('created_at < ?');args.append(datetime.combine(end+timedelta(days=1),datetime.min.time(),ARENA_ZONE).astimezone(UTC).isoformat())
-        if status: filters.append('effective_status(status, ready_at) = ?');args.append(status)
+        if status: filters.append('effective_status(status, ready_at, created_at) = ?');args.append(status)
         if court: filters.append("json_extract(selection, '$.court') = ?");args.append(court)
         where=' WHERE '+' AND '.join(filters) if filters else ''
         now = datetime.now(UTC)

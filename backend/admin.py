@@ -13,7 +13,7 @@ from typing import Callable
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 
-from backend.orders import OrderStore, download_deadline
+from backend.orders import OrderStore, effective_status
 from recorder.continuous import ARENA_ZONE, COURTS, RecordingWindow, parse_wall_time
 from recorder.settings import load_settings
 from recorder.health import read_health
@@ -55,10 +55,8 @@ def last_segment(root: Path, court: str) -> datetime | None:
 
 def register_order_status(db, now: datetime) -> None:
     """Derive expiry without rewriting payment history or running cleanup."""
-    def effective(status, ready_at):
-        deadline = download_deadline(ready_at) if status == 'ready' else None
-        return 'expired' if deadline is not None and now >= deadline else status
-    db.create_function('effective_status', 2, effective, deterministic=True)
+    db.create_function('effective_status', 3, lambda status, ready_at, created_at:
+                       effective_status(status, ready_at, created_at, now), deterministic=True)
 
 
 # An expired export still represents a simulated payment. Legacy expired orders
@@ -76,10 +74,10 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
         counts = {status: 0 for status in STATUSES}
         register_order_status(db, now)
         paid_cents = 0
-        for row in db.execute(f'SELECT effective_status(status, ready_at) AS effective, COUNT(*) AS n, SUM({PAID_CENTS_SQL}) AS cents FROM orders GROUP BY effective'):
+        for row in db.execute(f'SELECT effective_status(status, ready_at, created_at) AS effective, COUNT(*) AS n, SUM({PAID_CENTS_SQL}) AS cents FROM orders GROUP BY effective'):
             counts[row['effective']] = row['n']
             paid_cents += row['cents']
-        rows = db.execute('SELECT id, selection, duration_seconds, price_cents, effective_status(status, ready_at) AS status, created_at '
+        rows = db.execute('SELECT id, selection, duration_seconds, price_cents, effective_status(status, ready_at, created_at) AS status, created_at '
                           'FROM orders ORDER BY created_at DESC, id DESC LIMIT ?', (limit,)).fetchall()
         orders = []
         for row in rows:
