@@ -1,13 +1,46 @@
 """Bounded API guard for a single Uvicorn process; not a replacement for a firewall."""
 import asyncio
 import re
+import shutil
 import time
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 
+from fastapi import Request
+from fastapi.exceptions import RequestValidationError
 from starlette.responses import JSONResponse
 
 MAX_BODY = 16 * 1024
+# Provisional pilot limits. Keep free space for recording and paid exports.
+PREVIEW_CACHE_MAX_BYTES = 2 * 1024**3
+PREVIEW_FREE_RESERVE_BYTES = 10 * 1024**3
+PREVIEW_TTL_SECONDS = 24 * 60 * 60
+SINGLE_RANGE = re.compile(rb'bytes=(?:[0-9]{1,19}-[0-9]{0,19}|-[0-9]{1,19})')
+
+
+async def safe_validation_error(request: Request, exc: RequestValidationError):
+    # Do not echo untrusted data (including passwords or order tokens), and
+    # avoid serializing non-finite floats from invalid JSON/model input.
+    return JSONResponse({'detail': 'Invalid request data'}, status_code=422)
+
+
+def preview_capacity(root: Path) -> bool:
+    """Bound retained preview bytes; this is admission control, not a disk quota."""
+    if root.is_symlink() or root.parent.is_symlink():
+        return False
+    if shutil.disk_usage(root).free < PREVIEW_FREE_RESERVE_BYTES:
+        return False
+    total = 0
+    for path in root.iterdir():
+        if path.is_symlink():
+            return False
+        if path.is_file():
+            total += path.stat().st_size
+            if total >= PREVIEW_CACHE_MAX_BYTES:
+                return False
+    return True
+
+
 # (per-client, across all clients), per fixed 60-second window.
 LIMITS = {'all': (240, 1200), 'preview': (6, 24), 'catalog': (60, 240), 'order': (30, 120)}
 PUBLIC_READ = re.compile(r'/api/(?:health|courts|checkout/config|courts/court0[1-4]/recordings|previews/[0-9a-fA-F-]{36})')
@@ -125,6 +158,11 @@ class PublicGuard:
         ip = (scope.get('client') or ('unknown', 0))[0]
         if not self.limits.allow(ip, group_for(path, method)):
             return await reject(429, 'Too many requests. Try again shortly.', {'Retry-After': '60'})
+        if path.startswith(('/api/previews/', '/api/downloads/')):
+            ranges = [v for k, v in scope['headers'] if k.lower() == b'range']
+            # Browser playback and resume need a single byte range, not multipart.
+            if ranges and (len(ranges) != 1 or not SINGLE_RANGE.fullmatch(ranges[0])):
+                return await reject(400, 'Invalid or unsupported byte range')
         if method in ('POST', 'PUT', 'PATCH'):
             lengths = [v for k, v in scope['headers'] if k.lower() == b'content-length']
             if lengths:

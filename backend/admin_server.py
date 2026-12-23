@@ -11,12 +11,13 @@ import json
 
 from fastapi import FastAPI, HTTPException, Request, Query
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.trustedhost import TrustedHostMiddleware
 from backend.admin import ASSETS, SECURITY, STATUSES, snapshot, register_order_status, PAID_CENTS_SQL
 from backend.admin_auth import load_credentials, verify
 from backend.orders import OrderStore
-from backend.public_security import PublicGuard
+from backend.public_security import PublicGuard, safe_validation_error
 from recorder.continuous import ARENA_ZONE
 from recorder.settings import Settings, load_settings, save_settings
 from recorder.storage_lock import storage_lock, StorageBusy
@@ -39,6 +40,7 @@ class OperationalSettings(BaseModel):
 def create_admin_app(storage=Path('storage'), *, testing=False):
     storage=Path(storage).resolve()
     app=FastAPI(title='Arena Replay Admin',docs_url=None,redoc_url=None,openapi_url=None)
+    app.add_exception_handler(RequestValidationError, safe_validation_error)
     app.add_middleware(TrustedHostMiddleware,allowed_hosts=['127.0.0.1','localhost']+(['testserver'] if testing else []))
     origins={'http://127.0.0.1:8001','http://localhost:8001'} | ({'http://testserver'} if testing else set())
     state_lock=Lock(); store_lock=Lock(); sessions={}; failures=[]; store=None

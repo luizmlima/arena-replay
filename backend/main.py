@@ -9,13 +9,16 @@ from typing import Literal
 from uuid import UUID, uuid4
 import logging
 import os
+import time
 
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import FileResponse, JSONResponse
+from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderConflict, OrderStore
-from backend.public_security import PublicGuard, private_file
+from backend.public_security import (PublicGuard, private_file, safe_validation_error,
+                                     preview_capacity, PREVIEW_TTL_SECONDS)
 from backend.fulfillment import Tickets, filenames, worker, worker_lease
 from recorder.catalog import CatalogError, export_ranges, load_catalog, select_range, utc
 from recorder.continuous import ARENA_ZONE, COURTS
@@ -26,11 +29,13 @@ log = logging.getLogger(__name__)
 
 
 class TimeRange(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     start: datetime
     end: datetime
 
 
 class QuoteRequest(BaseModel):
+    model_config = ConfigDict(extra='forbid')
     mode: Literal['replay', 'full_hour'] = 'replay'
     ranges: list[TimeRange] = Field(min_length=1, max_length=30)
 
@@ -96,6 +101,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
                     return
                 await self.app(scope, receive, send)
 
+    app.add_exception_handler(RequestValidationError, safe_validation_error)
     app.add_middleware(StorageMiddleware)
     app.add_middleware(PublicGuard, public_mode=public_mode)
     previews = storage / 'previews' / 'api'
@@ -153,6 +159,8 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
 
     @app.get('/api/courts/{court}/recordings')
     def recordings(court: str, day: date | None = None):
+        if day == date.max:
+            raise HTTPException(422, "Invalid recording day")
         segments = catalog(court)
         intervals = []
         for segment in segments:
@@ -280,11 +288,19 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         if not preview_lock.acquire(blocking=False):
             raise HTTPException(429, 'Another preview is being generated.')
         try:
+            if previews.is_symlink() or previews.parent.is_symlink():
+                raise HTTPException(503, 'Preview storage unavailable')
             previews.mkdir(parents=True, exist_ok=True)
+            if not preview_capacity(previews):
+                raise HTTPException(503, 'Preview storage temporarily unavailable')
             identifier = uuid4()
             with TemporaryDirectory(prefix='api-preview-', dir=previews) as temp:
                 raw = export_ranges(segments, ranges, Path(temp) / 'raw.mp4')
-                generate_preview(raw, previews / f'{identifier}.mp4')
+                output = previews / f'{identifier}.mp4'
+                generate_preview(raw, output)
+            if not preview_capacity(previews):
+                output.unlink(missing_ok=True)
+                raise HTTPException(503, 'Preview storage temporarily unavailable')
             return {'id': str(identifier), 'url': f'/api/previews/{identifier}', 'watermarked': True}
         except (ValueError, RuntimeError, OSError):
             log.exception('Preview generation failed')
@@ -295,7 +311,7 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
     @app.get('/api/previews/{identifier}')
     def get_preview(identifier: UUID):
         path = previews / f'{identifier}.mp4'
-        if not private_file(storage, path):
+        if not private_file(storage, path) or path.stat().st_mtime <= time.time() - PREVIEW_TTL_SECONDS:
             raise HTTPException(404, 'Preview not found')
         return FileResponse(path, media_type='video/mp4', headers={'Cache-Control': 'no-store'})
 

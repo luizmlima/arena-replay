@@ -20,6 +20,7 @@ from recorder.continuous import COURTS
 from recorder.storage_lock import storage_lock
 from backend.fulfillment import filenames
 from backend.orders import download_deadline
+from backend.public_security import PREVIEW_TTL_SECONDS
 
 LOG = logging.getLogger(__name__)
 SESSION_NAME = re.compile(r'\d{8}T\d{6}\.\d{6}Z-[0-9a-f]{8}')
@@ -218,7 +219,7 @@ def plan(storage: Path, now: datetime, days: int = 7) -> list[Candidate]:
         except ValueError:
             continue
         stat = path.stat()
-        if stat.st_mtime <= (now-timedelta(days=1)).timestamp():
+        if stat.st_mtime <= (now-timedelta(seconds=PREVIEW_TTL_SECONDS)).timestamp():
             result.append(Candidate(path,'preview',stat.st_size))
     return result
 
