@@ -5,7 +5,7 @@ from uuid import uuid4
 import pytest
 from fastapi.testclient import TestClient
 from backend.main import create_app
-from backend.public_security import MAX_BODY, RequestLimits, PublicGuard
+from backend.public_security import MAX_BODY, RequestLimits, PublicGuard, CATALOG_ADMISSION_SLOTS
 from recorder.catalog import Segment
 
 
@@ -61,7 +61,7 @@ def test_chunked_body_limit_without_length():
 
 def test_preview_limit_ignores_spoofed_forwarding(tmp_path):
     client = TestClient(create_app(tmp_path))
-    for i in range(6):
+    for i in range(24):
         assert client.post('/api/courts/court01/preview', json={},headers={'X-Forwarded-For':f'10.0.0.{i}'}).status_code == 422
     response = client.post('/api/courts/court01/preview', json={}, headers={'X-Forwarded-For':'10.0.0.99'})
     assert response.status_code == 429 and response.headers['retry-after'] == '60'
@@ -70,7 +70,7 @@ def test_preview_limit_ignores_spoofed_forwarding(tmp_path):
 def test_limits_global_and_reset():
     now = [0]
     limits = RequestLimits(clock=lambda: now[0])
-    for i in range(24): assert limits.allow(str(i), 'preview')
+    for i in range(48): assert limits.allow(str(i), 'preview')
     assert not limits.allow('new', 'preview')
     now[0] = 60
     assert limits.allow('new', 'preview')
@@ -101,10 +101,10 @@ def test_concurrency_rejection_and_release():
         async def receive(): return {'type':'http.request','body':b''}
         sent = []
         async def send(message): sent.append(message)
-        for _ in range(4): assert guard.catalog_slots.acquire(blocking=False)
+        for _ in range(CATALOG_ADMISSION_SLOTS): assert guard.catalog_slots.acquire(blocking=False)
         await guard(scope, receive, send)
         assert sent[0]['status']==503
-        for _ in range(4): guard.catalog_slots.release()
+        for _ in range(CATALOG_ADMISSION_SLOTS): guard.catalog_slots.release()
         sent.clear()
         await guard(scope, receive, send)
         assert sent[0]['status']==200

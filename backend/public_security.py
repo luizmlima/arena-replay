@@ -42,7 +42,12 @@ def preview_capacity(root: Path) -> bool:
 
 
 # (per-client, across all clients), per fixed 60-second window.
-LIMITS = {'all': (240, 1200), 'preview': (6, 24), 'catalog': (60, 240), 'order': (30, 120)}
+LIMITS = {'all': (240, 1200), 'preview': (24, 48), 'catalog': (60, 240), 'order': (30, 120)}
+# One active encoder and up to nine admitted preview requests waiting/reading.
+# Separate from catalog and checkout slots; all requests still share the global cap.
+CATALOG_ADMISSION_SLOTS = 12
+PREVIEW_ADMISSION_SLOTS = 10
+PREVIEW_WAIT_SECONDS = 60
 PUBLIC_READ = re.compile(r'/api/(?:health|courts|checkout/config|courts/court0[1-4]/recordings|previews/[0-9a-fA-F-]{36})')
 PUBLIC_POST = re.compile(r'/api/courts/court0[1-4]/(?:preview|quote)')
 
@@ -105,7 +110,9 @@ class PublicGuard:
         self.public_mode = public_mode
         self.limits = RequestLimits()
         self.slots = BoundedSemaphore(32)
-        self.catalog_slots = BoundedSemaphore(4)
+        self.catalog_slots = BoundedSemaphore(CATALOG_ADMISSION_SLOTS)
+        self.preview_slots = BoundedSemaphore(PREVIEW_ADMISSION_SLOTS)
+        self.preview_turn = asyncio.Lock()
         self.media_slots = BoundedSemaphore(8)
         # Slow uploads and checkout writes must not exhaust all API slots.
         self.write_slots = BoundedSemaphore(12)
@@ -120,13 +127,15 @@ class PublicGuard:
         needed = [self.slots]
         method = scope['method']
         group = group_for(path, method)
-        if method in ('POST', 'PUT', 'PATCH'):
+        if group == 'preview':
+            needed.append(self.preview_slots)
+        elif method in ('POST', 'PUT', 'PATCH'):
             needed.append(self.write_slots)
         if group == 'order':
             needed.append(self.order_slots)
         if method in ('GET', 'HEAD') and path.startswith('/api/orders/'):
             needed.append(self.order_read_slots)
-        if group in ('catalog', 'preview'):
+        if group == 'catalog':
             needed.append(self.catalog_slots)
         if path.startswith(('/api/previews/', '/api/downloads/')):
             needed.append(self.media_slots)
@@ -175,6 +184,7 @@ class PublicGuard:
             # Browser playback and resume need a single byte range, not multipart.
             if ranges and (len(ranges) != 1 or not SINGLE_RANGE.fullmatch(ranges[0])):
                 return await reject(400, 'Invalid or unsupported byte range')
+        disconnect_receive = receive
         if method in ('POST', 'PUT', 'PATCH'):
             lengths = [v for k, v in scope['headers'] if k.lower() == b'content-length']
             if lengths:
@@ -213,4 +223,37 @@ class PublicGuard:
                     return {'type': 'http.request', 'body': bytes(body), 'more_body': False}
                 return await original_receive()
             receive = replay_receive
-        return await self.app(scope, receive, secured_send)
+        if group_for(path, method) != 'preview':
+            return await self.app(scope, receive, secured_send)
+
+        # Queue only after body validation and peer/global rate admission. Waiting
+        # is async, before the storage lock and before Starlette's worker thread.
+        # The lock is FIFO on the single ASGI event loop; the outer semaphore
+        # bounds queued+active requests and preserves catalog/checkout capacity.
+        async def wait_disconnect():
+            while True:
+                if (await disconnect_receive())['type'] == 'http.disconnect':
+                    return
+                await asyncio.sleep(0.05)
+
+        turn = asyncio.create_task(self.preview_turn.acquire())
+        disconnected = asyncio.create_task(wait_disconnect())
+        try:
+            done, _ = await asyncio.wait((turn, disconnected),
+                timeout=PREVIEW_WAIT_SECONDS, return_when=asyncio.FIRST_COMPLETED)
+            if disconnected in done:
+                disconnected.result()
+                return
+            if turn not in done:
+                return await reject(503, 'Preview queue busy. Please retry.', {'Retry-After': '5'})
+            await turn
+            disconnected.cancel()
+            await asyncio.gather(disconnected, return_exceptions=True)
+            return await self.app(scope, receive, secured_send)
+        finally:
+            # Also release if a timeout/disconnect races with acquiring the lock.
+            turn.cancel()
+            disconnected.cancel()
+            await asyncio.gather(turn, disconnected, return_exceptions=True)
+            if not turn.cancelled() and turn.exception() is None and turn.result():
+                self.preview_turn.release()
