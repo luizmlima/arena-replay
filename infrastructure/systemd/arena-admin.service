@@ -1,0 +1,28 @@
+[Unit]
+Description=Arena Replay - Private administrative panel
+PartOf=arena-replay.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=arena
+Group=arena
+WorkingDirectory=/home/arena/Documents/arena-replay
+Environment=PYTHONUNBUFFERED=1
+Environment=PATH=/home/arena/Documents/arena-replay/.venv/bin:/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/arena-replay/pilot.env
+ExecStart=/home/arena/Documents/arena-replay/.venv/bin/python -m uvicorn backend.admin_server:app --host 127.0.0.1 --port 8001 --workers 1 --no-proxy-headers --no-access-log
+Restart=on-failure
+RestartSec=15s
+TimeoutStopSec=2min
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/home/arena/Documents/arena-replay/storage
+StandardOutput=journal
+StandardError=journal
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=200

@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 from recorder.storage_lock import StorageBusy, storage_lock
 from recorder.settings import load_settings
 from recorder.health import publish
+from recorder.deployment import StorageUnavailable, require_recordings_mount, require_recording_capacity
 
 LOG = logging.getLogger(__name__)
 COURTS = tuple(f"court{i:02d}" for i in range(1, 5))
@@ -219,6 +220,7 @@ def main() -> int:
     if shutil.which("ffmpeg") is None:
         parser.error("FFmpeg must be installed")
     root = args.root.resolve()
+    require_recordings_mount(args.root.absolute().parent)
     root.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     cameras = [Camera(court, f"{args.rtsp_base.rstrip('/')}/{court}") for court in COURTS]
@@ -238,6 +240,7 @@ def main() -> int:
     held = False
     next_settings_check = 0.0
     next_heartbeat = 0.0
+    next_capacity_check = 0.0
     # Only one recorder can own a storage root/heartbeat.
     instance = (root.parent / '.recorder-instance.lock').open('a')
     try:
@@ -263,6 +266,15 @@ def main() -> int:
                     LOG.exception("Invalid settings; retaining last valid recording window")
                 next_settings_check = time.monotonic() + 2
             allowed = supervisor.window is None or supervisor.window.includes(now)
+            if time.monotonic() >= next_capacity_check:
+                try:
+                    require_recordings_mount(args.root.absolute().parent)
+                    if allowed:
+                        require_recording_capacity(root.parent)
+                except (StorageUnavailable, OSError, ValueError) as exc:
+                    LOG.error("Recording storage unavailable: %s", exc)
+                    return 1
+                next_capacity_check = time.monotonic() + 2
             if allowed and not held:
                 try:
                     guard.enter_context(storage_lock(root.parent))

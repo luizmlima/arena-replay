@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 import fcntl
 from pathlib import Path
+from recorder.deployment import StorageUnavailable, require_recordings_mount
 
 
 class StorageBusy(RuntimeError):
@@ -10,6 +11,10 @@ class StorageBusy(RuntimeError):
 
 @contextmanager
 def storage_lock(storage: Path, *, exclusive: bool = False):
+    try:
+        require_recordings_mount(storage)
+    except StorageUnavailable as exc:
+        raise StorageBusy(str(exc)) from exc
     storage.mkdir(parents=True, exist_ok=True)
     with (storage / '.maintenance.lock').open('a') as handle:
         mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH

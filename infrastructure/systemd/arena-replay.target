@@ -1,0 +1,7 @@
+[Unit]
+Description=Arena Replay local pilot services
+Wants=arena-api.service arena-admin.service arena-recorder.service arena-maintenance.service
+After=arena-api.service arena-admin.service arena-recorder.service arena-maintenance.service
+
+[Install]
+WantedBy=multi-user.target

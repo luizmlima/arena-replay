@@ -1,0 +1,7 @@
+# Optional HOST-WIDE limits; review existing settings before installing.
+# /etc/systemd/journald.conf.d/70-arena-replay.conf
+[Journal]
+SystemMaxUse=500M
+SystemKeepFree=2G
+RuntimeMaxUse=100M
+MaxRetentionSec=14day
