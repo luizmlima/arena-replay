@@ -7,6 +7,7 @@ import logging
 import re
 import ssl
 import sqlite3
+import time
 import urllib.request
 import urllib.error
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from threading import Event
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import UUID, uuid5, NAMESPACE_URL
 
 from backend.orders import OrderStore, payment_deadline
 from recorder.storage_lock import storage_lock, StorageBusy
@@ -69,6 +70,12 @@ class MercadoPagoSandbox:
             'transactions': {'payments': [{'amount': amount, 'payment_method': {'id': 'pix', 'type': 'bank_transfer'}}]},
         }, identifier)
 
+    def cancel(self, provider_id: str, reference: str):
+        if not re.fullmatch(r'ORDTST[A-Za-z0-9_-]{1,100}', provider_id):
+            raise PixError('Unrecognized sandbox order')
+        key = str(uuid5(NAMESPACE_URL, "arena-pix-cancel:" + reference))
+        return self._request('/v1/orders/' + provider_id + '/cancel', {}, key)
+
     def get(self, provider_id: str):
         if not re.fullmatch(r'ORDTST[A-Za-z0-9_-]{1,100}', provider_id):
             raise PixError('Unrecognized sandbox order')
@@ -110,7 +117,17 @@ def verified(data, reference, cents, provider_id=None, payment_id=None):
         waiting = statuses == ('action_required', 'waiting_transfer', 'action_required', 'waiting_transfer')
         # Only provider-confirmed approval is allowed to authorize exports. Unknown or
         # terminal statuses need review; do not release source holds automatically.
-        state = 'approved' if approved else 'pending' if waiting else 'review'
+        # Release a hold only for an explicitly canceled unpaid transaction.
+        # Failed, disputed, refunded and unknown combinations remain reviewable.
+        closed = (statuses[:2] in (('canceled','canceled'), ('canceled','expired'))
+                  and statuses[2:] == ('canceled','canceled')
+                  and all(Decimal(str(v)) == 0 for v in
+                          (data.get('total_paid_amount', '0'), p.get('paid_amount', '0'))))
+        if approved:
+            for value in (data.get('total_paid_amount', str(amount)), p.get('paid_amount', str(amount))):
+                if Decimal(str(value)) != amount:
+                    raise ValueError
+        state = 'approved' if approved else 'pending' if waiting else 'closed' if closed else 'review'
         qr, image = None, None
         if waiting:
             if not ticket:
@@ -140,6 +157,8 @@ def require_sandbox(storage: Path):
 class PixService:
     def __init__(self, store: OrderStore, provider):
         self.store, self.provider = store, provider
+        self._wake = Event()
+        self._cancel_retry = {}
         with store.connection() as db:
             db.execute('''CREATE TABLE IF NOT EXISTS pix_sandbox (
                 order_id TEXT PRIMARY KEY, provider_id TEXT UNIQUE, payment_id TEXT UNIQUE,
@@ -151,11 +170,14 @@ class PixService:
 
     def public(self, identifier: str):
         with self.store.connection() as db:
-            row = db.execute('SELECT state, qr, image FROM pix_sandbox WHERE order_id=?', (identifier,)).fetchone()
+            row = db.execute('SELECT p.state, p.qr, p.image, o.status, o.created_at FROM pix_sandbox p JOIN orders o ON o.id=p.order_id WHERE p.order_id=?', (identifier,)).fetchone()
         if row is None:
             return None
-        return {'state': row['state'], 'qr_code': row['qr'] if row['state']=='pending' else None,
-                'qr_code_base64': row['image'] if row['state']=='pending' else None}
+        state = row['state']
+        if state == 'pending' and payment_deadline(row['created_at']) <= datetime.now(UTC):
+            state = 'review'  # hide payable QR once local deadline passes
+        return {'state': state, 'qr_code': row['qr'] if state=='pending' else None,
+                'qr_code_base64': row['image'] if state=='pending' else None}
 
     def start(self, identifier: UUID, token: UUID):
         oid = str(identifier)
@@ -185,33 +207,62 @@ class PixService:
             raise PixError('Cobrança não confirmada. Não gere outra; consulte o pedido de teste.') from None
         return self.store.get(identifier, token)
 
-    def apply(self, identifier, data, *, creation=False):
+    def apply(self, identifier, data, *, creation=False, recovery=False):
         with self.store.connection() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT p.*,o.price_cents,o.status FROM pix_sandbox p JOIN orders o ON o.id=p.order_id WHERE p.order_id=?', (identifier,)).fetchone()
-            if row is None or row['state'] == 'approved':
+            if row is None or row['state'] == 'approved' or row['status'] == 'expired':
                 return
             if creation and row['state'] != 'creating':
                 raise PixError('Unexpected create state')
-            if not creation and not row['provider_id']:
+            if recovery and (row['state'] != 'review' or row['provider_id'] or row['payment_id']):
+                raise PixError('Only an unbound reviewed intent may be recovered')
+            if not creation and not recovery and not row['provider_id']:
                 raise PixError('Unbound provider order')
             oid, pid, state, qr, image = verified(data, identifier, row['price_cents'], row['provider_id'], row['payment_id'])
             # POST binds identities but never releases fulfillment; only an authenticated GET may do so.
-            if creation and state == 'approved':
-                state = 'pending'
-            if state == 'approved' and row['status'] != 'pending_payment':
+            if creation and state in ('approved','closed'):
+                state = 'pending' if state == 'approved' else 'review'
+            if state in ('approved','closed') and row['status'] != 'pending_payment':
                 raise PixError('Unexpected Arena order status')
             db.execute('UPDATE pix_sandbox SET provider_id=?,payment_id=?,state=?,qr=?,image=? WHERE order_id=?',
-                       (oid,pid,state,qr,image,identifier))
+                       (oid,pid,'review' if state == 'closed' else state,qr,image,identifier))
             if state == 'approved':
                 db.execute("UPDATE orders SET status='paid',payment_hold=0 WHERE id=? AND status='pending_payment'", (identifier,))
 
+            elif state == 'closed':
+                db.execute("UPDATE orders SET status='expired',payment_hold=0 WHERE id=? AND status='pending_payment'", (identifier,))
+        return state
+
+    def bind_missing(self, identifier: str, provider_id: str):
+        """Operator supplies an existing sandbox ID; authenticated GET validates binding.
+        No creation retry, no manual approval, no clearing holds on not-found.
+        Caller holds the exclusive worker lease and shared storage lock.
+        """
+        with self.store.connection() as db:
+            row = db.execute('SELECT state,provider_id,payment_id FROM pix_sandbox WHERE order_id=?', (identifier,)).fetchone()
+        if not row or row['state'] != 'review' or row['provider_id'] or row['payment_id']:
+            raise PixError('No unbound reviewed intent')
+        data = self.provider.get(provider_id)
+        if not isinstance(data, dict) or data.get('id') != provider_id:
+            raise PixError('Provider ID mismatch')
+        return self.apply(identifier, data, recovery=True)
+
     def reconcile(self):
         with self.store.connection() as db:
-            pending = db.execute("SELECT order_id,provider_id FROM pix_sandbox WHERE state IN ('pending','review') AND provider_id IS NOT NULL ORDER BY started_at").fetchall()
+            pending = db.execute("SELECT p.order_id,p.provider_id,o.created_at FROM pix_sandbox p JOIN orders o ON o.id=p.order_id WHERE p.state IN ('pending','review') AND p.provider_id IS NOT NULL AND o.status='pending_payment' ORDER BY p.started_at").fetchall()
+        active_ids = {row['order_id'] for row in pending}
+        self._cancel_retry = {k:v for k,v in self._cancel_retry.items() if k in active_ids}
         for row in pending:
             try:
-                self.apply(row['order_id'], self.provider.get(row['provider_id']))
+                state = self.apply(row['order_id'], self.provider.get(row['provider_id']))
+                if (state == 'pending' and payment_deadline(row['created_at']) <= datetime.now(UTC)
+                        and time.monotonic() >= self._cancel_retry.get(row['order_id'], 0)):
+                    self._cancel_retry[row['order_id']] = time.monotonic() + 60
+                    # GET before cancel: a late approval wins. Ignore POST response;
+                    # another verified GET is mandatory before releasing any hold.
+                    self.provider.cancel(row['provider_id'], row['order_id'])
+                    self.apply(row['order_id'], self.provider.get(row['provider_id']))
             except (PixError, OSError, sqlite3.IntegrityError):
                 LOG.warning('Sandbox reconciliation not verified for %s', row['order_id'])
 
@@ -219,12 +270,25 @@ class PixService:
         with self.store.connection() as db:
             db.execute("UPDATE pix_sandbox SET state='review' WHERE state='creating'")
 
+    def notification(self, provider_id: str):
+        # The body is unsigned. Only a known, pending identity may wake polling.
+        with self.store.connection() as db:
+            known = db.execute("SELECT 1 FROM pix_sandbox p JOIN orders o ON o.id=p.order_id WHERE p.provider_id=? AND o.status='pending_payment'", (provider_id,)).fetchone()
+        if known:
+            self._wake.set()
+
     def loop(self, storage: Path, stop: Event):
-        while not stop.wait(5):
+        while not stop.is_set():
+            self._wake.wait(5)
+            self._wake.clear()
+            if stop.is_set():
+                break
             try:
                 with storage_lock(storage):
                     self.reconcile()
             except StorageBusy:
-                continue
+                pass
             except Exception:
                 LOG.error('Sandbox reconciliation failed; source holds retained')
+            # Coalesce repeated deliveries and bound the rate of provider queries.
+            stop.wait(2)

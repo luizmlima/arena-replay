@@ -11,11 +11,12 @@ import logging
 import os
 import time
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
+from backend.pix_webhook import valid_signature
 from backend.orders import OrderCapacity, OrderConflict, OrderStore
 from backend.pix_sandbox import PixService, PixError, require_sandbox, MARKER, AMOUNT_CENTS
 from backend.public_security import (PublicGuard, private_file, safe_validation_error,
@@ -47,7 +48,7 @@ class OrderRequest(QuoteRequest):
 
 
 def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = None,
-               public_mode: bool | None = None, pix_provider=None) -> FastAPI:
+               public_mode: bool | None = None, pix_provider=None, pix_webhook_secret: str | None = None) -> FastAPI:
     storage = Path(storage).resolve()
     enabled = os.getenv('ARENA_TEST_PAYMENTS') == '1' if test_payments is None else test_payments
     public_mode = os.getenv('ARENA_PUBLIC_MODE') == '1' if public_mode is None else public_mode
@@ -60,6 +61,8 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         require_sandbox(storage)
     elif (storage / MARKER).exists():
         raise RuntimeError('Sandbox storage requires explicit Pix sandbox mode')
+    if pix_webhook_secret and not pix_enabled:
+        raise RuntimeError('Webhook secret requires sandbox mode')
     fulfill_enabled = enabled or pix_enabled
     pix = None
     tickets = Tickets()
@@ -268,6 +271,19 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         if order is None:
             raise HTTPException(404, 'Order not found')
         return order | {'pix': pix.public(str(identifier))}
+
+    @app.post('/api/pix/webhook')
+    def pix_webhook(request: Request):
+        if pix is None or not pix_webhook_secret:
+            raise HTTPException(404, 'Webhook disabled')
+        ids = request.query_params.getlist('data.id')
+        signatures = request.headers.getlist('x-signature')
+        request_ids = request.headers.getlist('x-request-id')
+        if (len(ids) != 1 or len(signatures) != 1 or len(request_ids) != 1
+                or not valid_signature(pix_webhook_secret, ids[0], request_ids[0], signatures[0])):
+            raise HTTPException(401, 'Invalid notification')
+        pix.notification(ids[0])
+        return {'received': True}
 
     @app.post('/api/orders/{identifier}/simulate-payment')
     def simulate_payment(identifier: UUID, x_order_token: UUID4 = Header()):

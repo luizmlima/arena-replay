@@ -200,3 +200,148 @@ def test_interrupted_intent_and_known_provider_recovery(setup):
     restarted.reconcile()
     assert store.get(oid,token)['status']=='paid'
     assert provider.calls==1
+
+
+def canceled_payload(reference):
+    data = payload(reference)
+    data.update(status='canceled', status_detail='expired', total_paid_amount='0.00')
+    data['transactions']['payments'][0].update(status='canceled',status_detail='canceled', paid_amount='0.00')
+    return data
+
+
+def test_cutoff_cancels_only_after_get_and_confirms_again(setup, monkeypatch):
+    _,store,token,oid=setup
+    class Unpaid(Provider):
+        closed=False
+        cancels=0
+        def get(self, provider_id):
+            return canceled_payload(self.ref) if self.closed else payload(self.ref)
+        def cancel(self, provider_id, reference):
+            assert reference==self.ref and provider_id=='ORDTSTabc'
+            self.cancels+=1
+            self.closed=True
+            return payload(self.ref,True)  # POST is deliberately not trusted
+    p=Unpaid(); service=PixService(store,p); service.start(oid,token)
+    monkeypatch.setattr('backend.pix_sandbox.payment_deadline',lambda _:datetime.now(UTC)-timedelta(minutes=1))
+    assert service.public(str(oid))['qr_code'] is None
+    service.reconcile()
+    assert store.get(oid,token)['status']=='expired' and p.cancels==1
+    assert store.claim() is None
+    with store.connection() as db:
+        assert db.execute('SELECT payment_hold FROM orders').fetchone()[0]==0
+    service.reconcile(); assert p.cancels==1
+
+
+def test_cutoff_approval_wins_and_never_cancels(setup,monkeypatch):
+    _,store,token,oid=setup
+    p=Provider(); service=PixService(store,p); service.start(oid,token)
+    monkeypatch.setattr('backend.pix_sandbox.payment_deadline',lambda _:datetime.now(UTC)-timedelta(minutes=1))
+    service.reconcile()
+    assert store.get(oid,token)['status']=='paid'
+
+
+def test_cancel_timeout_retains_hold_and_no_second_post_immediately(setup, monkeypatch):
+    _,store,token,oid=setup
+    class Timeout(Provider):
+        cancels=0
+        def get(self,_): return payload(self.ref)
+        def cancel(self,*_):
+            self.cancels+=1
+            raise PixError('ambiguous cancel')
+    p=Timeout(); service=PixService(store,p); service.start(oid,token)
+    monkeypatch.setattr('backend.pix_sandbox.payment_deadline',lambda _:datetime.now(UTC)-timedelta(minutes=1))
+    service.reconcile(); service.reconcile()
+    assert p.cancels==1 and service.public(str(oid))['qr_code'] is None
+    with store.connection() as db:
+        assert db.execute('SELECT payment_hold FROM orders').fetchone()[0]==1
+    assert store.claim() is None
+
+
+@pytest.mark.parametrize('mutate',[
+    lambda d:d.update(total_paid_amount='50.00'),
+    lambda d:d['transactions']['payments'][0].update(paid_amount='1.00'),
+    lambda d:d['transactions']['payments'][0].update(status='processed',status_detail='accredited'),
+    lambda d:d.update(status='failed',status_detail='expired'),
+])
+def test_ambiguous_terminal_status_never_releases_hold(mutate):
+    data=canceled_payload('ref'); mutate(data)
+    assert verified(data,'ref',5000)[2]=='review'
+
+
+def test_missing_id_recovery_requires_verified_get(setup):
+    _,store,token,oid=setup
+    class Lost(Provider):
+        def create(self, identifier,cents):
+            super().create(identifier,cents)
+            raise PixError('response lost')
+    p=Lost(); service=PixService(store,p)
+    with pytest.raises(PixError): service.start(oid,token)
+    with pytest.raises(PixError): service.bind_missing(str(uuid4()),'ORDTSTabc')
+    assert service.bind_missing(str(oid),'ORDTSTabc')=='approved'
+    assert store.get(oid,token)['status']=='paid' and p.calls==1
+    with pytest.raises(PixError): service.bind_missing(str(oid),'ORDTSTabc')
+
+
+def test_cancel_stable_key_distinct_from_creation(monkeypatch):
+    p=MercadoPagoSandbox('APP_USR'+'x'*20); records=[]
+    monkeypatch.setattr(p,'_request',lambda *args:records.append(args))
+    ref=str(uuid4()); p.cancel('ORDTSTabc',ref);p.cancel('ORDTSTabc',ref)
+    assert records[0]==records[1] and records[0][2]!=ref
+    assert records[0][0]=='/v1/orders/ORDTSTabc/cancel'
+
+
+def test_signed_webhook_is_only_a_wake_signal(setup,monkeypatch):
+    import time, hashlib, hmac
+    storage,store,token,oid=setup
+    provider=Provider(); secret='test-secret'
+    monkeypatch.setattr('backend.main.worker',lambda storage,store,stop:stop.wait())
+    monkeypatch.setattr('backend.pix_sandbox.PixService.loop',lambda self,storage,stop:stop.wait())
+    with TestClient(create_app(storage,test_payments=False,public_mode=False,pix_provider=provider,pix_webhook_secret=secret)) as client:
+        assert client.post('/api/orders/'+str(oid)+'/pix',headers={'X-Order-Token':str(token)}).status_code==200
+        ts=str(int(time.time()*1000)); req='request-123'
+        digest=hmac.new(secret.encode(),f'id:ORDTSTabc;request-id:{req};ts:{ts};'.encode(),hashlib.sha256).hexdigest()
+        headers={'x-signature':f'ts={ts},v1={digest}','x-request-id':req}
+        route='/api/pix/webhook?data.id=ORDTSTabc'
+        assert client.post(route,json={'data':{'status':'processed'}}).status_code==401
+        assert client.post(route+'&data.id=ORDTSTabc',headers=headers).status_code==401
+        assert client.post(route.replace('abc','wrong'),headers=headers).status_code==401
+        for _ in range(2):
+            assert client.post(route,headers=headers,json={'data':{'status':'processed'}}).status_code==200
+        assert store.get(oid,token)['status']=='pending_payment' and store.claim() is None
+        PixService(store,provider).reconcile()
+        assert store.get(oid,token)['status']=='paid'
+
+
+def test_signature_rejects_old_and_duplicate_fields():
+    import hashlib,hmac
+    from backend.pix_webhook import valid_signature
+    secret='secret'; ts='1760000000000'; oid='ORDTSTabc'; req='test-req'
+    digest=hmac.new(secret.encode(),f'id:{oid};request-id:{req};ts:{ts};'.encode(),hashlib.sha256).hexdigest()
+    sig=f'ts={ts},v1={digest}'
+    assert valid_signature(secret,oid,req,sig,now=1760000000)
+    assert not valid_signature(secret,oid,req,sig,now=1760000301)
+    assert not valid_signature(secret,oid,req,sig+',ts='+ts,now=1760000000)
+    assert not valid_signature(secret,oid.lower(),req,sig,now=1760000000)
+
+
+def test_recovery_wrong_reference_keeps_intent_unbound(setup):
+    _,store,token,oid=setup
+    class Lost(Provider):
+        def create(self,*_):
+            raise PixError('lost')
+        def get(self,_):
+            return payload(str(uuid4()),True)
+    service=PixService(store,Lost())
+    with pytest.raises(PixError): service.start(oid,token)
+    with pytest.raises(PixError): service.bind_missing(str(oid),'ORDTSTabc')
+    with store.connection() as db:
+        assert db.execute('SELECT provider_id FROM pix_sandbox').fetchone()[0] is None
+        assert db.execute('SELECT payment_hold FROM orders').fetchone()[0]==1
+    assert store.claim() is None
+
+
+def test_webhook_disabled_without_explicit_secret(tmp_path):
+    with TestClient(create_app(tmp_path,test_payments=False)) as client:
+        assert client.post('/api/pix/webhook').status_code==404
+    with pytest.raises(RuntimeError):
+        create_app(tmp_path,pix_webhook_secret='not-a-real-secret')
