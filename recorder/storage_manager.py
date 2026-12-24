@@ -130,10 +130,11 @@ def protected(storage: Path, now: datetime) -> dict[str, list[tuple[datetime, da
     with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True, timeout=5)) as db:
         columns = {row[1] for row in db.execute('PRAGMA table_info(orders)')}
         ready_column = 'ready_at' if 'ready_at' in columns else 'NULL'
-        rows = db.execute(f'SELECT id, selection, status, {ready_column}, created_at FROM orders').fetchall()
-    for identifier, raw, status, ready_at, created_at in rows:
+        hold_column = 'payment_hold' if 'payment_hold' in columns else '0'
+        rows = db.execute(f'SELECT id, selection, status, {ready_column}, created_at, {hold_column} FROM orders').fetchall()
+    for identifier, raw, status, ready_at, created_at, hold in rows:
         deadline = download_deadline(ready_at)
-        if status == 'pending_payment' and now >= payment_deadline(created_at):
+        if status == 'pending_payment' and not hold and now >= payment_deadline(created_at):
             continue
         if status == 'expired' or (status == 'ready' and deadline is not None and now >= deadline):
             continue

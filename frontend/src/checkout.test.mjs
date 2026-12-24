@@ -25,3 +25,16 @@ test('different court, delivery or range is not silently matched',()=>{assert.eq
 test('matching tolerates ISO spelling and range ordering',()=>{const second={start:'2026-11-26T03:01:00Z',end:'2026-11-26T03:01:10Z'};const e={...entry,body:{...entry.body,ranges:[...entry.body.ranges,second]}};const reordered={...e.body,ranges:[second,{start:'2026-11-26T03:00:00.000Z',end:'2026-11-26T03:00:10.000Z'}]};assert.equal(matchingEntry([e],e.court,reordered),e);});
 test('explicit replacement of expired token creates new attempt once',()=>{const s=memory();saveEntry(s,[],{...entry,id:'expired-order'});const next=reserveEntry(s,entry.court,entry.body,()=> 'replacement',entry.token);assert.equal(next.entry.token,'replacement');assert.equal(reserveEntry(s,entry.court,entry.body,()=>{throw Error('duplicate');},entry.token).entry.token,'replacement');assert.equal(readSaved(s).length,2);});
 test('HTTP pilot fallback generates a cryptographically sourced version 4 UUID',()=>{const token=newOrderToken({getRandomValues:b=>{b.fill(255);return b;}});assert.equal(token,'ffffffff-ffff-4fff-bfff-ffffffffffff');});
+
+import {checkoutConfig,startPix} from './checkout.mjs';
+test('Pix is opt-in with exact sandbox fixture',async()=>{
+ for(const c of [{pix_sandbox:true},{pix_sandbox:true,pix_fixture_cents:500},{pix_fixture_cents:5000}]){
+  assert.equal((await checkoutConfig(async()=>({ok:true,json:async()=>c}))).pix_sandbox,false);
+ }
+ assert.equal((await checkoutConfig(async()=>({ok:true,json:async()=>({pix_sandbox:true,pix_fixture_cents:5000})}))).pix_sandbox,true);
+});
+test('Pix POST sends only order token, no client amount or approval',async()=>{
+ const e={...entry,id:result.id};
+ await startPix(e,async(url,opts)=>{assert.equal(url,'/api/orders/order-1/pix');assert.equal(opts.method,'POST');assert.equal(opts.headers['X-Order-Token'],entry.token);assert.equal(opts.body,undefined);return {ok:true,json:async()=>result};});
+ await assert.rejects(startPix(e,async()=>({ok:false})),/mesmo pedido/);
+});

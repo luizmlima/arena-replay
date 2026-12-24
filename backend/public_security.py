@@ -83,7 +83,7 @@ def group_for(path, method):
         return 'preview'
     if path.endswith(('/recordings', '/quote')):
         return 'catalog'
-    if method == 'POST' and path.endswith(('/orders', '/simulate-payment')):
+    if method == 'POST' and path.endswith(('/orders', '/simulate-payment', '/pix')):
         return 'order'
     return 'all'
 

@@ -74,10 +74,10 @@ def snapshot(storage: Path, store: OrderStore, limit: int, now: datetime | None 
         counts = {status: 0 for status in STATUSES}
         register_order_status(db, now)
         paid_cents = 0
-        for row in db.execute(f'SELECT effective_status(status, ready_at, created_at) AS effective, COUNT(*) AS n, SUM({PAID_CENTS_SQL}) AS cents FROM orders GROUP BY effective'):
+        for row in db.execute(f'SELECT CASE WHEN payment_hold=1 THEN status ELSE effective_status(status, ready_at, created_at) END AS effective, COUNT(*) AS n, SUM({PAID_CENTS_SQL}) AS cents FROM orders GROUP BY effective'):
             counts[row['effective']] = row['n']
             paid_cents += row['cents']
-        rows = db.execute('SELECT id, selection, duration_seconds, price_cents, effective_status(status, ready_at, created_at) AS status, created_at '
+        rows = db.execute('SELECT id, selection, duration_seconds, price_cents, CASE WHEN payment_hold=1 THEN status ELSE effective_status(status, ready_at, created_at) END AS status, created_at '
                           'FROM orders ORDER BY created_at DESC, id DESC LIMIT ?', (limit,)).fetchall()
         orders = []
         for row in rows:

@@ -17,6 +17,7 @@ from fastapi.exceptions import RequestValidationError
 from pydantic import BaseModel, ConfigDict, Field, UUID4
 
 from backend.orders import OrderCapacity, OrderConflict, OrderStore
+from backend.pix_sandbox import PixService, PixError, require_sandbox, MARKER, AMOUNT_CENTS
 from backend.public_security import (PublicGuard, private_file, safe_validation_error,
                                      preview_capacity, PREVIEW_TTL_SECONDS)
 from backend.fulfillment import Tickets, filenames, worker, worker_lease
@@ -46,36 +47,54 @@ class OrderRequest(QuoteRequest):
 
 
 def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = None,
-               public_mode: bool | None = None) -> FastAPI:
+               public_mode: bool | None = None, pix_provider=None) -> FastAPI:
     storage = Path(storage).resolve()
     enabled = os.getenv('ARENA_TEST_PAYMENTS') == '1' if test_payments is None else test_payments
     public_mode = os.getenv('ARENA_PUBLIC_MODE') == '1' if public_mode is None else public_mode
     if public_mode and enabled:
         raise RuntimeError('Public mode cannot be combined with simulated payments.')
+    pix_enabled = pix_provider is not None
+    if pix_enabled:
+        if enabled or public_mode:
+            raise RuntimeError('Pix sandbox cannot be combined with public or simulated mode')
+        require_sandbox(storage)
+    elif (storage / MARKER).exists():
+        raise RuntimeError('Sandbox storage requires explicit Pix sandbox mode')
+    fulfill_enabled = enabled or pix_enabled
+    pix = None
     tickets = Tickets()
 
     @asynccontextmanager
     async def lifespan(app):
         # Acquire ownership before recovering interrupted jobs; a second API
         # instance must never reset jobs that an active worker still owns.
+        nonlocal pix
         with ExitStack() as owner:
-            if enabled:
+            if fulfill_enabled:
                 owner.enter_context(worker_lease(storage))
             with storage_lock(storage):
                 store = order_store()
-                if enabled:
+                if pix_enabled:
+                    pix = PixService(store, pix_provider)
+                    pix.recover()
+                if fulfill_enabled:
                     store.recover_interrupted()
-            if not enabled:
+            if not fulfill_enabled:
                 yield
                 return
             stop = Event()
             thread = Thread(target=worker, args=(storage, store, stop), daemon=True)
             thread.start()
+            reconciliation = Thread(target=pix.loop, args=(storage, stop), daemon=True) if pix is not None else None
+            if reconciliation:
+                reconciliation.start()
             try:
                 yield
             finally:
                 stop.set()
                 thread.join()
+                if reconciliation:
+                    reconciliation.join()
 
     app = FastAPI(title='Arena Replay', version='0.3.0', description='Local prototype. Test payments only; never expose to the public internet.', lifespan=lifespan,
                   docs_url=None if public_mode else "/docs",
@@ -230,11 +249,25 @@ def create_app(storage: Path = Path('storage'), *, test_payments: bool | None = 
         order = order_store().get(identifier, x_order_token)
         if order is None:
             raise HTTPException(404, 'Order not found')
+        if pix is not None:
+            order['pix'] = pix.public(str(identifier))
         return order
 
     @app.get('/api/checkout/config')
     def checkout_config():
-        return {'test_payments': enabled}
+        return {'test_payments': enabled} | ({'pix_sandbox': True, 'pix_fixture_cents': AMOUNT_CENTS} if pix_enabled else {})
+
+    @app.post('/api/orders/{identifier}/pix')
+    def start_pix(identifier: UUID, x_order_token: UUID4 = Header()):
+        if pix is None:
+            raise HTTPException(404, 'Pix sandbox disabled')
+        try:
+            order = pix.start(identifier, x_order_token)
+        except PixError as exc:
+            raise HTTPException(409, str(exc)) from None
+        if order is None:
+            raise HTTPException(404, 'Order not found')
+        return order | {'pix': pix.public(str(identifier))}
 
     @app.post('/api/orders/{identifier}/simulate-payment')
     def simulate_payment(identifier: UUID, x_order_token: UUID4 = Header()):

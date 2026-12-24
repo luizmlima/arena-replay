@@ -74,3 +74,18 @@ export function reserveEntry(storage,court,body,makeToken=newOrderToken,replaceT
  const entry={token:makeToken(),court,body,id:null};
  return {entry,entries:saveEntry(storage,entries,entry)};
 }
+
+// Only the explicit sandbox configuration can expose Pix in this pilot.
+export async function checkoutConfig(fetcher = fetch) {
+  const response = await fetcher('/api/checkout/config', {cache:'no-store'});
+  if (!response.ok) return {test_payments:false,pix_sandbox:false};
+  const config = await response.json();
+  return {test_payments:config.test_payments===true,pix_sandbox:config.pix_sandbox===true && config.pix_fixture_cents===5000};
+}
+/** @param {any} entry @param {typeof fetch} fetcher */
+export async function startPix(entry, fetcher = fetch) {
+  if (!entry.id) throw new Error('Pedido ainda não foi criado.');
+  const response = await fetcher(`/api/orders/${encodeURIComponent(entry.id)}/pix`, {method:'POST',headers:{'X-Order-Token':entry.token},cache:'no-store'});
+  if (!response.ok) throw new Error('Não foi possível confirmar a criação do Pix. Consulte o mesmo pedido antes de tentar novamente.');
+  return response.json();
+}
